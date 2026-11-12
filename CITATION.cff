@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use PAQR3, please cite it using the metadata below."
+type: software
+title: "PAQR3: poly(A) site usage quantification from RNA-Seq data"
+abstract: >-
+  PAQR3 quantifies the usage of poly(A) sites (PAS) from standard RNA-Seq
+  coverage. It splits genes into segments at the PAS of a PAS atlas, finds
+  the coverage drops at PAS with a monotone ANOVA model, and blends the
+  observed usage with the atlas prior.
+authors:
+  - family-names: Balajti
+    given-names: Máté
+    orcid: "https://orcid.org/0009-0000-3932-3964"
+    affiliation: "Biozentrum, University of Basel"
+version: 0.8.0
+license: MIT
+repository-code: "https://github.com/zavolanlab/PAQR3"
+keywords:
+  - bioinformatics
+  - polyadenylation
+  - alternative polyadenylation
+  - poly(A) site
+  - RNA-Seq
