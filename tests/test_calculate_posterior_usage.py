@@ -15,7 +15,7 @@ class TestCalculatePosteriorUsage:
     def test_observed_rpm_normalised_to_1e6(self):
         df = _df(
             segment_id=["s1"],
-            rna_drop_cov=[500.0],
+            drop_cov=[500.0],
             atlas_rpm=[0.0],
         )
         result = CalculatePosteriorUsage(weight=1.0).compute(df)
@@ -25,7 +25,7 @@ class TestCalculatePosteriorUsage:
     def test_observed_rpm_proportional(self):
         df = _df(
             segment_id=["s1", "s1"],
-            rna_drop_cov=[100.0, 300.0],
+            drop_cov=[100.0, 300.0],
             atlas_rpm=[0.0, 0.0],
         )
         result = CalculatePosteriorUsage(weight=1.0).compute(df)
@@ -35,7 +35,7 @@ class TestCalculatePosteriorUsage:
     def test_zero_total_drop_gives_zero_observed_rpm(self):
         df = _df(
             segment_id=["s1", "s1"],
-            rna_drop_cov=[0.0, 0.0],
+            drop_cov=[0.0, 0.0],
             atlas_rpm=[50.0, 50.0],
         )
         result = CalculatePosteriorUsage(weight=0.5).compute(df)
@@ -44,7 +44,7 @@ class TestCalculatePosteriorUsage:
     def test_weight_zero_is_pure_atlas(self):
         df = _df(
             segment_id=["s1", "s1"],
-            rna_drop_cov=[200.0, 100.0],
+            drop_cov=[200.0, 100.0],
             atlas_rpm=[300.0, 100.0],
         )
         result = CalculatePosteriorUsage(weight=0.0).compute(df)
@@ -57,7 +57,7 @@ class TestCalculatePosteriorUsage:
     def test_weight_one_is_pure_observed(self):
         df = _df(
             segment_id=["s1", "s1"],
-            rna_drop_cov=[200.0, 100.0],
+            drop_cov=[200.0, 100.0],
             atlas_rpm=[0.0, 0.0],
         )
         result = CalculatePosteriorUsage(weight=1.0).compute(df)
@@ -70,7 +70,7 @@ class TestCalculatePosteriorUsage:
     def test_posterior_rpm_blends_correctly(self):
         df = _df(
             segment_id=["s1"],
-            rna_drop_cov=[1000.0],
+            drop_cov=[1000.0],
             atlas_rpm=[200.0],
         )
         w = 0.4
@@ -81,7 +81,7 @@ class TestCalculatePosteriorUsage:
     def test_posterior_rel_usage_sums_to_one_per_segment(self):
         df = _df(
             segment_id=["s1", "s1", "s1"],
-            rna_drop_cov=[100.0, 200.0, 300.0],
+            drop_cov=[100.0, 200.0, 300.0],
             atlas_rpm=[10.0, 20.0, 30.0],
         )
         result = CalculatePosteriorUsage(weight=0.1).compute(df)
@@ -91,7 +91,7 @@ class TestCalculatePosteriorUsage:
     def test_atlas_rel_usage_sums_to_one_per_segment(self):
         df = _df(
             segment_id=["s1", "s1"],
-            rna_drop_cov=[100.0, 100.0],
+            drop_cov=[100.0, 100.0],
             atlas_rpm=[200.0, 400.0],
         )
         result = CalculatePosteriorUsage(weight=0.1).compute(df)
@@ -103,7 +103,7 @@ class TestCalculatePosteriorUsage:
     def test_multi_segment_normalisation_is_independent(self):
         df = _df(
             segment_id=["s1", "s1", "s2", "s2"],
-            rna_drop_cov=[100.0, 300.0, 50.0, 50.0],
+            drop_cov=[100.0, 300.0, 50.0, 50.0],
             atlas_rpm=[10.0, 30.0, 5.0, 5.0],
         )
         result = CalculatePosteriorUsage(weight=0.1).compute(df)
@@ -115,7 +115,7 @@ class TestCalculatePosteriorUsage:
     def test_output_has_required_columns(self):
         df = _df(
             segment_id=["s1"],
-            rna_drop_cov=[100.0],
+            drop_cov=[100.0],
             atlas_rpm=[50.0],
         )
         result = CalculatePosteriorUsage().compute(df)
@@ -130,7 +130,7 @@ class TestCalculatePosteriorUsage:
     def test_atlas_nan_treated_as_zero(self):
         df = _df(
             segment_id=["s1"],
-            rna_drop_cov=[100.0],
+            drop_cov=[100.0],
             atlas_rpm=[float("nan")],
         )
         result = CalculatePosteriorUsage(weight=0.5).compute(df)
@@ -139,7 +139,7 @@ class TestCalculatePosteriorUsage:
     def test_input_dataframe_not_mutated(self):
         df = _df(
             segment_id=["s1"],
-            rna_drop_cov=[100.0],
+            drop_cov=[100.0],
             atlas_rpm=[50.0],
         )
         original_cols = set(df.columns)

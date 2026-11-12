@@ -189,8 +189,8 @@ class TestRunSegment:
         out = paqr3.run_segment()
         df = pd.read_csv(out, sep="\t")
         for col in (
-            "chrom", "start", "end", "subsegment_id",
-            "strand", "overlapping_pas_id", "atlas_rpm",
+            "chr", "start", "end", "subsegment_id",
+            "strand", "pas_id", "atlas_rpm",
         ):
             assert col in df.columns
 
@@ -269,9 +269,10 @@ class TestRunQuant:
             tmp_path / "test_sample_results" / "test_sample_segment_results.tsv",
             sep="\t",
         )
-        for col in ("chr", "start", "end", "strand", "segment_id",
-                    "rna_sum_drop_cov", "f_stat", "p_value", "rna_monotone"):
-            assert col in df.columns
+        assert list(df.columns) == [
+            "chr", "start", "end", "strand", "segment_id",
+            "n_pas", "status", "f_stat", "sum_drop_cov",
+        ]
 
     def test_subsegment_results_columns(
         self, tmp_path, segments_tsv, test_bw_pos, test_bw_neg

@@ -19,7 +19,6 @@ dependencies = [
     "pandas>=1.5",
     "pybedtools",
     "pyBigWig",
-    "scipy>=1.7",
 ]
 keywords = ["bioinformatics", "polyadenylation", "poly(A) site", "RNA-Seq", "quantification"]
 classifiers = [

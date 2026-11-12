@@ -13,7 +13,6 @@ from paqr3.calculate_cov_metrics import (
     CalculateCoverages,
     _assign_cluster_ids,
     _read_coverage_batch,
-    compute_drops_and_usage,
     evaluate_all_pas_usage_patterns,
     json_serial,
     process_segment,
@@ -78,8 +77,8 @@ class TestEvaluateAllPasUsagePatterns:
             _sub(".", [0.0, 0.0]),
         ]
         result = evaluate_all_pas_usage_patterns(subsegments, "seg1")
-        assert result is not None
-        assert result["pas_usage"]["pas1"] == 0.0
+        assert result["status"] == "zero_coverage"
+        assert result["pas_usage"] == {}
         assert result["f_stat"] is None
 
     def test_single_pas_coverage_above_zero_usage_one(self):
@@ -94,8 +93,7 @@ class TestEvaluateAllPasUsagePatterns:
     def test_single_pas_zero_coverage_usage_zero(self):
         subsegments = [_sub("pas1", [0.0])]
         result = evaluate_all_pas_usage_patterns(subsegments, "seg1")
-        assert result is not None
-        assert result["pas_usage"]["pas1"] == 0.0
+        assert result["status"] == "zero_coverage"
 
     def test_single_pas_zero_cov_with_nonzero_trailing(self):
         # pas1 has zero coverage but trailing has non-zero → avoids early exit
@@ -105,43 +103,42 @@ class TestEvaluateAllPasUsagePatterns:
             _sub(".", [5.0, 5.0]),
         ]
         result = evaluate_all_pas_usage_patterns(subsegments, "seg1")
-        assert result is not None
-        assert result["pas_usage"]["pas1"] == 0.0
+        assert result["status"] == "no_drop"
+        assert result["pas_usage"] == {}
 
     def test_single_pas_trailing_higher_than_pas_usage_zero(self):
         # Trailing coverage exceeds PAS coverage (rising profile) → no
-        # genuine poly(A) signal → usage=0 and rna_monotone=0.
+        # genuine poly(A) signal → status no_drop, no usage.
         subsegments = [
             _sub("pas1", [3.0] * 20),
             _sub(".", [6.0] * 20),
         ]
         result = evaluate_all_pas_usage_patterns(subsegments, "seg1")
-        assert result is not None
-        assert result["pas_usage"]["pas1"] == pytest.approx(0.0)
-        assert result["rna_monotone"] == 0
+        assert result["status"] == "no_drop"
+        assert result["pas_usage"] == {}
 
     def test_single_pas_drop_equals_pas_minus_trailing(self):
-        # rna_drop_cov must equal PAS_mean - trailing_mean, not PAS_mean.
+        # drop_cov must equal PAS_mean - trailing_mean, not PAS_mean.
         subsegments = [
             _sub("pas1", [10.0] * 20),
             _sub(".", [4.0] * 20),
         ]
         result = evaluate_all_pas_usage_patterns(subsegments, "seg1")
         assert result is not None
-        assert result["rna_drop_cov"][0] == pytest.approx(6.0)  # 10 - 4
+        assert result["drop_cov"][0] == pytest.approx(6.0)  # 10 - 4
 
-    def test_too_many_pas_returns_none(self):
-        # 11 PAS with max_pas_count=10 → should return None
+    def test_too_many_pas(self):
+        # 11 PAS with max_pas_count=10 → skipped
         subsegments = [_sub(f"pas{i}", [float(10 - i)]) for i in range(11)]
         result = evaluate_all_pas_usage_patterns(
             subsegments, "seg1", max_pas_count=10
         )
-        assert result is None
+        assert result["status"] == "too_many_pas"
 
-    def test_no_pas_returns_none(self):
+    def test_no_pas(self):
         subsegments = [_sub(".", [5.0, 5.0])]
         result = evaluate_all_pas_usage_patterns(subsegments, "seg1")
-        assert result is None
+        assert result["status"] == "no_pas"
 
     def test_two_pas_clear_monotone_drop(self):
         # Strong monotone drop: 100 → 50 → 10
@@ -171,7 +168,7 @@ class TestEvaluateAllPasUsagePatterns:
             total = sum(result["pas_usage"].values())
             assert total == pytest.approx(1.0, abs=1e-6)
 
-    def test_f_stat_threshold_too_high_returns_none(self):
+    def test_f_stat_threshold_too_high(self):
         # Two PAS with identical coverage → F-stat = 0, no pattern passes.
         # (Single-PAS bypasses the F-stat check, so we need 2+ PAS.)
         subsegments = [
@@ -182,7 +179,21 @@ class TestEvaluateAllPasUsagePatterns:
         result = evaluate_all_pas_usage_patterns(
             subsegments, "seg1", f_stat_threshold=1e9
         )
-        assert result is None
+        assert result["status"] == "below_f_threshold"
+
+    def test_flat_coverage_with_zero_threshold_is_no_drop(self):
+        # With F threshold 0 the flat patterns (F = 0) pass the test, but
+        # none has a positive drop → status no_drop, not "quantified".
+        subsegments = [
+            _sub("pas1", [10.0] * 4),
+            _sub("pas2", [10.0] * 4),
+            _sub(".", [10.0] * 4),
+        ]
+        result = evaluate_all_pas_usage_patterns(
+            subsegments, "seg1", f_stat_threshold=0
+        )
+        assert result["status"] == "no_drop"
+        assert result["pas_usage"] == {}
 
     def test_result_keys_present(self):
         subsegments = [
@@ -194,9 +205,8 @@ class TestEvaluateAllPasUsagePatterns:
         )
         assert result is not None
         for key in (
-            "pas_usage", "f_stat", "p_value",
-            "rna_drop_cov", "rna_sum_drop_cov",
-            "rna_monotone", "unique_pas_ids",
+            "status", "pas_usage", "f_stat",
+            "drop_cov", "sum_drop_cov", "unique_pas_ids",
         ):
             assert key in result
 
@@ -251,77 +261,6 @@ class TestPasClustering:
 
 
 # ---------------------------------------------------------------------------
-# compute_drops_and_usage
-# ---------------------------------------------------------------------------
-
-
-class TestComputeDropsAndUsage:
-    def _make_group(self, rows: list[dict]) -> pd.DataFrame:
-        return pd.DataFrame(rows)
-
-    def test_drops_computed_correctly(self):
-        group = self._make_group([
-            {"subsegment_id": "s:001", "mean_cov": 100.0, "pas_id": "pas1"},
-            {"subsegment_id": "s:002", "mean_cov": 40.0, "pas_id": "."},
-        ])
-        result = compute_drops_and_usage(group)
-        drops = result["rna_drop_cov"].tolist()
-        # drop[0] = 100 - 40 = 60; drop[1] = 0 (last always 0)
-        assert drops[0] == pytest.approx(60.0)
-        assert drops[1] == pytest.approx(0.0)
-
-    def test_last_drop_always_zero(self):
-        group = self._make_group([
-            {"subsegment_id": "s:001", "mean_cov": 50.0, "pas_id": "pas1"},
-            {"subsegment_id": "s:002", "mean_cov": 30.0, "pas_id": "pas2"},
-            {"subsegment_id": "s:003", "mean_cov": 10.0, "pas_id": "."},
-        ])
-        result = compute_drops_and_usage(group)
-        assert result["rna_drop_cov"].iloc[-1] == pytest.approx(0.0)
-
-    def test_rna_usage_sums_to_one(self):
-        group = self._make_group([
-            {"subsegment_id": "s:001", "mean_cov": 100.0, "pas_id": "pas1"},
-            {"subsegment_id": "s:002", "mean_cov": 50.0, "pas_id": "pas2"},
-            {"subsegment_id": "s:003", "mean_cov": 10.0, "pas_id": "."},
-        ])
-        result = compute_drops_and_usage(group)
-        # None is stored as NaN in a DataFrame column
-        usages = result["rna_usage"].dropna().tolist()
-        assert sum(usages) == pytest.approx(1.0)
-
-    def test_trailing_subsegment_usage_is_none(self):
-        group = self._make_group([
-            {"subsegment_id": "s:001", "mean_cov": 100.0, "pas_id": "pas1"},
-            {"subsegment_id": "s:002", "mean_cov": 10.0, "pas_id": "."},
-        ])
-        result = compute_drops_and_usage(group)
-        # None assigned to a DataFrame column becomes NaN
-        usage_row = result[result["pas_id"] == "."].iloc[0]
-        assert pd.isna(usage_row["rna_usage"])
-
-    def test_monotone_flag_set_when_all_positive(self):
-        group = self._make_group([
-            {"subsegment_id": "s:001", "mean_cov": 100.0, "pas_id": "pas1"},
-            {"subsegment_id": "s:002", "mean_cov": 50.0, "pas_id": "pas2"},
-            {"subsegment_id": "s:003", "mean_cov": 10.0, "pas_id": "."},
-        ])
-        result = compute_drops_and_usage(group)
-        assert result["rna_monotone"].iloc[0] == 1
-
-    def test_sum_drop_cov_equals_sum_of_drops(self):
-        group = self._make_group([
-            {"subsegment_id": "s:001", "mean_cov": 80.0, "pas_id": "pas1"},
-            {"subsegment_id": "s:002", "mean_cov": 30.0, "pas_id": "pas2"},
-            {"subsegment_id": "s:003", "mean_cov": 10.0, "pas_id": "."},
-        ])
-        result = compute_drops_and_usage(group)
-        assert result["rna_sum_drop_cov"].iloc[0] == pytest.approx(
-            result["rna_drop_cov"].sum()
-        )
-
-
-# ---------------------------------------------------------------------------
 # CalculateCoverages.run() on real BigWig files
 # ---------------------------------------------------------------------------
 
@@ -335,19 +274,22 @@ class TestCalculateCoveragesRun:
         cs = ConstructSegments(test_gtf, test_atlas, 200)
         return _prepare_subsegments(cs.run(merge_distance=5))
 
-    def test_run_returns_two_dataframes(
+    def test_run_returns_three_dataframes(
         self, subsegments_df, test_bw_pos, test_bw_neg
     ):
         cc = CalculateCoverages(test_bw_pos, test_bw_neg)
-        raw_cov_df, usage_df = cc.run(subsegments_df)
+        raw_cov_df, usage_df, segment_df = cc.run(subsegments_df)
         assert isinstance(raw_cov_df, pd.DataFrame)
         assert isinstance(usage_df, pd.DataFrame)
+        assert set(segment_df["segment_id"]) == set(
+            subsegments_df["segment_id"]
+        )
 
     def test_raw_cov_has_all_subsegments(
         self, subsegments_df, test_bw_pos, test_bw_neg
     ):
         cc = CalculateCoverages(test_bw_pos, test_bw_neg)
-        raw_cov_df, _ = cc.run(subsegments_df)
+        raw_cov_df, _, _ = cc.run(subsegments_df)
         assert set(raw_cov_df["subsegment_id"]) == set(
             subsegments_df["subsegment_id"]
         )
@@ -356,7 +298,7 @@ class TestCalculateCoveragesRun:
         self, subsegments_df, test_bw_pos, test_bw_neg
     ):
         cc = CalculateCoverages(test_bw_pos, test_bw_neg)
-        raw_cov_df, _ = cc.run(subsegments_df)
+        raw_cov_df, _, _ = cc.run(subsegments_df)
         for col in ("gene_id", "segment_id", "subsegment_id", "pas_id", "mean_cov"):
             assert col in raw_cov_df.columns
 
@@ -364,7 +306,7 @@ class TestCalculateCoveragesRun:
         self, subsegments_df, test_bw_pos, test_bw_neg
     ):
         cc = CalculateCoverages(test_bw_pos, test_bw_neg)
-        _, usage_df = cc.run(subsegments_df)
+        _, usage_df, _ = cc.run(subsegments_df)
         if not usage_df.empty:
             assert (usage_df["pas_id"] != ".").all()
 
@@ -372,11 +314,11 @@ class TestCalculateCoveragesRun:
         self, subsegments_df, test_bw_pos, test_bw_neg
     ):
         cc = CalculateCoverages(test_bw_pos, test_bw_neg)
-        _, usage_df = cc.run(subsegments_df)
+        _, usage_df, _ = cc.run(subsegments_df)
         for col in (
             "gene_id", "segment_id", "subsegment_id", "pas_id",
-            "mean_cov", "rna_drop_cov", "rna_sum_drop_cov",
-            "rna_monotone", "rna_usage", "f_stat", "p_value",
+            "mean_cov", "drop_cov", "sum_drop_cov",
+            "observed_usage", "f_stat",
         ):
             assert col in usage_df.columns
 
@@ -384,15 +326,15 @@ class TestCalculateCoveragesRun:
         self, subsegments_df, test_bw_pos, test_bw_neg
     ):
         cc = CalculateCoverages(test_bw_pos, test_bw_neg)
-        raw_cov_df, _ = cc.run(subsegments_df)
+        raw_cov_df, _, _ = cc.run(subsegments_df)
         assert (raw_cov_df["mean_cov"] >= 0).all()
 
     def test_multithreaded_gives_same_result(
         self, subsegments_df, test_bw_pos, test_bw_neg
     ):
         cc = CalculateCoverages(test_bw_pos, test_bw_neg)
-        raw1, _ = cc.run(subsegments_df, n_threads=1)
-        raw2, _ = cc.run(subsegments_df, n_threads=2)
+        raw1, _, _ = cc.run(subsegments_df, n_threads=1)
+        raw2, _, _ = cc.run(subsegments_df, n_threads=2)
         merged = raw1.merge(
             raw2, on="subsegment_id", suffixes=("_1", "_2")
         )
@@ -414,8 +356,7 @@ class TestDebugLogPaths:
         result = evaluate_all_pas_usage_patterns(
             subsegments, "seg1", debug=True
         )
-        assert result is not None
-        assert result["pas_usage"]["pas1"] == 0.0
+        assert result["status"] == "zero_coverage"
 
     def test_single_pas_debug(self):
         subsegments = [
@@ -433,14 +374,14 @@ class TestDebugLogPaths:
         result = evaluate_all_pas_usage_patterns(
             subsegments, "seg1", debug=True, max_pas_count=10
         )
-        assert result is None
+        assert result["status"] == "too_many_pas"
 
     def test_no_pas_debug(self):
         subsegments = [_sub(".", [5.0, 5.0])]
         result = evaluate_all_pas_usage_patterns(
             subsegments, "seg1", debug=True
         )
-        assert result is None
+        assert result["status"] == "no_pas"
 
     def test_dfs_pattern_debug(self):
         subsegments = [
@@ -461,7 +402,7 @@ class TestDebugLogPaths:
         result = evaluate_all_pas_usage_patterns(
             subsegments, "seg1", debug=True, f_stat_threshold=1e9
         )
-        assert result is None
+        assert result["status"] == "below_f_threshold"
 
     def test_union_group_means_debug(self):
         subsegments = [
@@ -554,7 +495,7 @@ class TestGreedyMonotoneUnion:
             subsegments, "seg1", f_stat_threshold=0
         )
         assert result is not None
-        assert result["rna_monotone"] == 1
+        assert result["status"] == "quantified"
         assert result["debug_info"]["math_union_pattern"] == [1, 1, 1]
         assert result["debug_info"]["math_union_monotone"] == 0
         assert result["debug_info"]["selected_pattern"] == [1, 0, 1]
@@ -572,7 +513,7 @@ class TestGreedyMonotoneUnion:
             subsegments, "seg1", f_stat_threshold=0, debug=True
         )
         assert result is not None
-        assert result["rna_monotone"] == 1
+        assert result["status"] == "quantified"
 
     def test_monotone_math_union_unchanged_by_greedy(self):
         # When the mathematical union is already monotone, the greedy loop
@@ -586,7 +527,7 @@ class TestGreedyMonotoneUnion:
             subsegments, "seg1", f_stat_threshold=0
         )
         assert result is not None
-        assert result["rna_monotone"] == 1
+        assert result["status"] == "quantified"
         assert result["debug_info"]["math_union_monotone"] == 1
         assert (
             result["debug_info"]["selected_pattern"]
@@ -604,12 +545,10 @@ class TestProcessSegment:
         subs = [
             {"gene_id": "g1", "segment_id": "s1",
              "subsegment_id": "s1:001", "pas_id": "cs1",
-             "mean_cov": 50.0, "sum_squared_values": 0.0,
-             "coverage": np.array([50.0] * 20)},
+             "mean_cov": 50.0,             "coverage": np.array([50.0] * 20)},
             {"gene_id": "g1", "segment_id": "s1",
              "subsegment_id": "s1:002", "pas_id": ".",
-             "mean_cov": 5.0, "sum_squared_values": 0.0,
-             "coverage": np.array([5.0] * 20)},
+             "mean_cov": 5.0,             "coverage": np.array([5.0] * 20)},
         ]
         seg_id, out_subs, result = process_segment(
             ("s1", subs), max_pas_count=10, f_stat_threshold=0
@@ -618,15 +557,14 @@ class TestProcessSegment:
         assert out_subs is subs
         assert result is not None
 
-    def test_none_when_no_pas(self):
+    def test_no_pas_status(self):
         subs = [
             {"gene_id": "g1", "segment_id": "s1",
              "subsegment_id": "s1:001", "pas_id": ".",
-             "mean_cov": 5.0, "sum_squared_values": 0.0,
-             "coverage": np.array([5.0] * 10)},
+             "mean_cov": 5.0,             "coverage": np.array([5.0] * 10)},
         ]
         _, _, result = process_segment(("s1", subs))
-        assert result is None
+        assert result["status"] == "no_pas"
 
 
 # ---------------------------------------------------------------------------
@@ -669,7 +607,6 @@ def _dot_only_df() -> pd.DataFrame:
         "subsegment_id": "seg1:001",
         "pas_id": ".",
         "mean_cov": 10.0,
-        "sum_squared_values": 0.0,
         "coverage": np.array([10.0] * 5),
     }])
 
@@ -678,29 +615,22 @@ def _single_pas_df() -> pd.DataFrame:
     return pd.DataFrame([
         {"gene_id": "g1", "segment_id": "seg1",
          "subsegment_id": "seg1:001", "pas_id": "cs1",
-         "mean_cov": 80.0, "sum_squared_values": 0.0,
-         "coverage": np.array([80.0] * 20)},
+         "mean_cov": 80.0,         "coverage": np.array([80.0] * 20)},
         {"gene_id": "g1", "segment_id": "seg1",
          "subsegment_id": "seg1:002", "pas_id": ".",
-         "mean_cov": 10.0, "sum_squared_values": 0.0,
-         "coverage": np.array([10.0] * 20)},
+         "mean_cov": 10.0,         "coverage": np.array([10.0] * 20)},
     ])
 
 
 class TestEvaluatePasUsageModels:
-    def test_none_result_skipped_sequential(self):
+    @pytest.mark.parametrize("n_procs", [1, 2])
+    def test_skipped_segment_has_status_but_no_usage(self, n_procs):
         cc = CalculateCoverages("", "")
-        usage_df = cc.evaluate_pas_usage_models(
-            _dot_only_df(), n_procs=1
+        usage_df, segment_df = cc.evaluate_pas_usage_models(
+            _dot_only_df(), n_procs=n_procs
         )
         assert usage_df.empty
-
-    def test_none_result_skipped_parallel(self):
-        cc = CalculateCoverages("", "")
-        usage_df = cc.evaluate_pas_usage_models(
-            _dot_only_df(), n_procs=2
-        )
-        assert usage_df.empty
+        assert segment_df["status"].tolist() == ["no_pas"]
 
     def test_debug_json_written(self, tmp_path):
         cc = CalculateCoverages("", "")

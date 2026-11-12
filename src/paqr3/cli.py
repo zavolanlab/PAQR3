@@ -63,33 +63,41 @@ def _add_common_args(p: argparse.ArgumentParser) -> None:
         default="INFO",
         help="Log verbosity level (default: INFO).",
     )
+
+
+_DEBUG_BEDS = "debug BED files of genes, segments, subsegments and PAS"
+_DEBUG_QUANT = "all BigWigs and a per-segment debug JSON"
+
+
+def _add_emit_arg(
+    p: argparse.ArgumentParser, choices: list[str], debug_help: str
+) -> None:
+    """Add --emit, restricted to the modes meaningful for the command.
+
+    Args:
+        p: Sub-command parser.
+        choices: Allowed emit modes.
+        debug_help: What 'debug' writes for this sub-command.
+    """
+    descriptions = {
+        "mean_cov": "'mean_cov' → mean_cov BigWigs (per subsegment)",
+        "observed": "'observed' → observed_usage + observed_rpm BigWigs",
+        "posterior": "'posterior' → posterior_usage + posterior_rpm BigWigs",
+        "atlas": "'atlas' → atlas_usage + atlas_rpm BigWigs",
+        "all": "'all' → all four BigWig groups",
+        "debug": f"'debug' → {debug_help}",
+    }
     p.add_argument(
         "--emit",
         "-e",
         nargs="+",
-        choices=_EMIT_CHOICES,
+        choices=choices,
         default=None,
         metavar="MODE",
         help=(
-            "Additional outputs to emit.  Choices: "
-            + ", ".join(_EMIT_CHOICES)
-            + ".  'observed' → observed_usage.bw + observed_rpm.bw;"
-            " 'posterior' → posterior_rpm.bw + posterior_usage.bw;"
-            " 'atlas' → atlas_rpm.bw + atlas_usage.bw;"
-            " 'mean_cov' → mean_cov.bw (subsegment-level);"
-            " 'all' → all four BigWig groups;"
-            " 'debug' → all BigWigs + JSON + debug BEDs."
-            " Default: none (only the three results TSVs are written)."
-        ),
-    )
-    p.add_argument(
-        "--gzip",
-        "-g",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help=(
-            "Gzip-compress output TSV files (default: true). "
-            "Use --no-gzip to write plain TSVs."
+            "Additional outputs to write: "
+            + "; ".join(descriptions[c] for c in choices)
+            + ". Default: none."
         ),
     )
 
@@ -180,6 +188,16 @@ def _add_quant_args(p: argparse.ArgumentParser) -> None:
         ),
     )
     p.add_argument(
+        "--gzip",
+        "-g",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Gzip-compress the results TSVs (default: true). "
+            "Use --no-gzip to write plain TSVs."
+        ),
+    )
+    p.add_argument(
         "--threads",
         "-t",
         type=int,
@@ -192,8 +210,7 @@ def _add_quant_args(p: argparse.ArgumentParser) -> None:
         default=None,
         help=(
             "Path to a two-column chromosome-sizes file (chrom TAB size). "
-            "Required when any BigWig emit mode is requested "
-            "(final, mean_cov, rna_u, obs_rpm, post_rpm, all, debug)."
+            "Required with --emit (every emit mode writes BigWigs)."
         ),
     )
 
@@ -203,11 +220,6 @@ def _add_quant_args(p: argparse.ArgumentParser) -> None:
 # ---------------------------------------------------------------------------
 
 
-_BW_EMIT_TOKENS = frozenset(
-    {"mean_cov", "observed", "posterior", "atlas", "all", "debug"}
-)
-
-
 def _set_verbosity(args: argparse.Namespace) -> None:
     """Apply the --verbosity choice to the root logger."""
     level = logging.DEBUG if args.verbosity == "DEBUG" else logging.INFO
@@ -215,13 +227,12 @@ def _set_verbosity(args: argparse.Namespace) -> None:
 
 
 def _require_chr_sizes(args: argparse.Namespace) -> None:
-    """Exit with an error if BigWig modes are requested without --chr-sizes."""
-    emit = set(args.emit or [])
-    if emit & _BW_EMIT_TOKENS:
+    """Exit with an error if --emit is used without --chr-sizes."""
+    if args.emit:
         if not args.chr_sizes:
             print(
-                "Error: --chr-sizes is required when BigWig emit modes "
-                f"are requested ({', '.join(sorted(emit & _BW_EMIT_TOKENS))}).",
+                "Error: --chr-sizes is required with --emit "
+                f"({', '.join(sorted(set(args.emit)))}).",
                 file=sys.stderr,
             )
             sys.exit(1)
@@ -244,7 +255,6 @@ def _run_segment(args: argparse.Namespace) -> None:
         merge_distance=args.merge_distance,
         max_pas_count=0,
         emit=args.emit,
-        use_gzip=args.gzip,
     )
     paqr3.run_segment()
 
@@ -339,10 +349,11 @@ def main() -> None:
         description=(
             "Parse a GTF annotation, extend terminal exons, merge PAS "
             "sites and build sub-segments.  Produces a segments TSV "
-            "(plus a debug BED when --emit debug is set)."
+            "(plus debug BEDs when --emit debug is set)."
         ),
     )
     _add_common_args(p_seg)
+    _add_emit_arg(p_seg, ["debug"], _DEBUG_BEDS)
     _add_segment_args(p_seg)
     p_seg.set_defaults(func=_run_segment)
 
@@ -357,6 +368,7 @@ def main() -> None:
         ),
     )
     _add_common_args(p_quant)
+    _add_emit_arg(p_quant, _EMIT_CHOICES, _DEBUG_QUANT)
     p_quant.add_argument(
         "--segments-tsv",
         "-s",
@@ -377,6 +389,7 @@ def main() -> None:
         ),
     )
     _add_common_args(p_full)
+    _add_emit_arg(p_full, _EMIT_CHOICES, f"{_DEBUG_BEDS}, {_DEBUG_QUANT}")
     _add_segment_args(p_full)
     _add_quant_args(p_full)
     p_full.set_defaults(func=_run_full)

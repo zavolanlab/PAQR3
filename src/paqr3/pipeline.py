@@ -33,7 +33,7 @@ _EMIT_BW_SPEC: dict[str, list[tuple[str, str, str, str]]] = {
         ("raw", "mean_cov", "subseg", "mean_cov"),
     ],
     "observed": [
-        ("post", "rna_usage", "pas", "observed_usage"),
+        ("post", "observed_usage", "pas", "observed_usage"),
         ("post", "observed_rpm", "pas", "observed_rpm"),
     ],
     "posterior": [
@@ -238,8 +238,8 @@ def _prepare_subsegments(seg_df: pd.DataFrame) -> pd.DataFrame:
     """Derive the sub-segment table used for quantification.
 
     Adds segment_id and gene_id, parsed from subsegment_id
-    ({gene_id}:{TypeNNN}:{sub:03d}), and renames overlapping_pas_id to
-    pas_id.
+    ({gene_id}:{TypeNNN}:{sub:03d}), and renames chr to chrom (the
+    internal column name; outputs use chr again).
 
     Args:
         seg_df: Segments table (columns SEGMENTS_TSV_COLUMNS).
@@ -247,7 +247,7 @@ def _prepare_subsegments(seg_df: pd.DataFrame) -> pd.DataFrame:
     Returns:
         A new DataFrame with the extra columns.
     """
-    df = seg_df.rename(columns={"overlapping_pas_id": "pas_id"})
+    df = seg_df.rename(columns={"chr": "chrom"})
     df["segment_id"] = df["subsegment_id"].str.rsplit(":", n=1).str[0]
     df["gene_id"] = df["subsegment_id"].str.rsplit(":", n=2).str[0]
     return df
@@ -483,7 +483,7 @@ class PAQR3:
             self.coverage_bw_neg,
             f_stat_threshold=self.f_stat_threshold,
         )
-        raw_cov_df, usage_df = cc.run(
+        raw_cov_df, usage_df, segment_stats = cc.run(
             subsegments_df,
             output_debug_json=debug_json,
             n_threads=self.n_threads,
@@ -500,35 +500,11 @@ class PAQR3:
             usage_df["subsegment_id"].map(atlas_map).fillna(0.0)
         )
 
-        # Snapshot seg_stats (including rna_monotone) from the full
-        # F-stat-passing set before filtering, so _segment_results.tsv
-        # covers all passing segments with a 0/1 monotone flag.
-        seg_stats = (
-            usage_df[
-                [
-                    "segment_id",
-                    "rna_sum_drop_cov",
-                    "f_stat",
-                    "p_value",
-                    "rna_monotone",
-                ]
-            ]
-            .drop_duplicates("segment_id")
-            .reset_index(drop=True)
+        counts = segment_stats["status"].value_counts()
+        logger.info(
+            "Segment status counts: %s",
+            ", ".join(f"{k}={v}" for k, v in counts.items()),
         )
-
-        # Keep only monotone segments for all downstream usage / PAS outputs.
-        n_before = usage_df["segment_id"].nunique()
-        usage_df = usage_df[usage_df["rna_monotone"] == 1].reset_index(
-            drop=True
-        )
-        n_after = usage_df["segment_id"].nunique()
-        if n_before > n_after:
-            logger.info(
-                "Monotonicity filter: kept %d / %d segments "
-                "(dropped %d non-monotone).",
-                n_after, n_before, n_before - n_after,
-            )
 
         cpu = CalculatePosteriorUsage(weight=self.posterior_usage_weight)
         posterior_df = cpu.compute(usage_df)
@@ -547,7 +523,7 @@ class PAQR3:
             .reset_index()
         )
         segment_results = seg_coords.merge(
-            seg_stats, on="segment_id", how="inner"
+            segment_stats, on="segment_id", how="inner"
         )[
             [
                 "chrom",
@@ -555,10 +531,10 @@ class PAQR3:
                 "end",
                 "strand",
                 "segment_id",
-                "rna_sum_drop_cov",
+                "n_pas",
+                "status",
                 "f_stat",
-                "p_value",
-                "rna_monotone",
+                "sum_drop_cov",
             ]
         ].rename(columns={"chrom": "chr"})
         _write_tsv(
@@ -632,13 +608,12 @@ class PAQR3:
             [
                 "pas_id",
                 "subsegment_id",
-                "rna_usage",
+                "observed_usage",
                 "atlas_rel_usage",
                 "posterior_rel_usage",
             ]
         ].rename(
             columns={
-                "rna_usage": "observed_usage",
                 "atlas_rel_usage": "atlas_usage",
                 "posterior_rel_usage": "posterior_usage",
             }

@@ -23,12 +23,12 @@ class CalculatePosteriorUsage:
     def compute(self, usage_df: pd.DataFrame) -> pd.DataFrame:
         """Compute posterior relative usage.
 
-        Converts rna_drop_cov to observed_rpm (normalised to 1e6),
+        Converts drop_cov to observed_rpm (normalised to 1e6),
         blends with atlas_rpm using self.weight, then normalises
         posterior_rpm and atlas_rpm within each segment_id.
 
         Args:
-            usage_df: Per-PAS DataFrame with rna_drop_cov, atlas_rpm,
+            usage_df: Per-PAS DataFrame with drop_cov, atlas_rpm,
                 and segment_id columns. atlas_rpm must already be
                 present (carried through from the segments TSV).
 
@@ -38,9 +38,9 @@ class CalculatePosteriorUsage:
         """
         df = usage_df.copy()
 
-        total_drop = df["rna_drop_cov"].sum()
+        total_drop = df["drop_cov"].sum()
         df["observed_rpm"] = (
-            df["rna_drop_cov"] / total_drop * 1e6 if total_drop > 0 else 0.0
+            df["drop_cov"] / total_drop * 1e6 if total_drop > 0 else 0.0
         )
 
         w = self.weight

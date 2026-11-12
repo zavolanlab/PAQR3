@@ -42,16 +42,16 @@ def _examples(names: set[str], n: int = 3) -> str:
 # read by `paqr3 quant`.  pas_start/pas_end are nullable integers: they
 # are empty on trailing (non-PAS) sub-segments.
 SEGMENTS_TSV_COLUMNS: list[str] = [
-    "chrom", "start", "end", "subsegment_id", "strand",
-    "overlapping_pas_id", "atlas_rpm", "pas_start", "pas_end",
+    "chr", "start", "end", "subsegment_id", "strand",
+    "pas_id", "atlas_rpm", "pas_start", "pas_end",
 ]
 SEGMENTS_TSV_DTYPES: dict[str, str] = {
-    "chrom": "str",
+    "chr": "str",
     "start": "int64",
     "end": "int64",
     "subsegment_id": "str",
     "strand": "str",
-    "overlapping_pas_id": "str",
+    "pas_id": "str",
     "atlas_rpm": "float64",
     "pas_start": "Int64",
     "pas_end": "Int64",
@@ -1000,12 +1000,12 @@ class ConstructSegments:
                         pas_start = None
                         pas_end = None
                     tsv_rows.append({
-                        "chrom": sub.chrom,
+                        "chr": sub.chrom,
                         "start": sub.start,
                         "end": sub.end,
                         "subsegment_id": sub_id,
                         "strand": sub.strand,
-                        "overlapping_pas_id": rep_cs,
+                        "pas_id": rep_cs,
                         "atlas_rpm": rpm,
                         "pas_start": pas_start,
                         "pas_end": pas_end,

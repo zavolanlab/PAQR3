@@ -646,8 +646,8 @@ class TestComputeOnRealData:
         df = pd.read_csv(out_tsv, sep="\t")
         assert not df.empty
         for col in (
-            "chrom", "start", "end", "subsegment_id",
-            "strand", "overlapping_pas_id", "atlas_rpm",
+            "chr", "start", "end", "subsegment_id",
+            "strand", "pas_id", "atlas_rpm",
         ):
             assert col in df.columns
 

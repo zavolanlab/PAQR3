@@ -10,7 +10,6 @@ from functools import partial
 import numpy as np
 import pandas as pd  # type: ignore
 import pyBigWig  # type: ignore
-from scipy.stats import f  # type: ignore
 
 warnings.filterwarnings("ignore", category=FutureWarning, module="pandas")
 
@@ -37,6 +36,39 @@ def json_serial(obj):
     if isinstance(obj, np.ndarray):
         return obj.tolist()
     raise TypeError(f"Type {type(obj)} not serializable")
+
+
+# Per-segment outcome of the PAS usage evaluation (`status` column of the
+# segment results).  Only "quantified" segments contribute PAS usages.
+STATUS_QUANTIFIED = "quantified"  # usage pattern found; PAS usages reported
+STATUS_ZERO_COVERAGE = "zero_coverage"  # no coverage in the whole segment
+STATUS_NO_PAS = "no_pas"  # segment contains no PAS
+STATUS_TOO_MANY_PAS = "too_many_pas"  # more PAS clusters than max_pas_count
+STATUS_BELOW_F_THRESHOLD = "below_f_threshold"  # no pattern reached the F
+STATUS_NO_DROP = "no_drop"  # coverage does not drop after the PAS
+
+
+def _skipped_result(status, unique_pas_ids, debug_info=None):
+    """Result dict for a segment that yields no PAS usages.
+
+    Args:
+        status: One of the STATUS_* values other than STATUS_QUANTIFIED.
+        unique_pas_ids: PAS IDs in the segment, in transcript order.
+        debug_info: Optional details for the debug JSON.
+
+    Returns:
+        Result dict with the same keys as a quantified result.
+    """
+    return {
+        "status": status,
+        "pas_usage": {},
+        "f_stat": None,
+        "drop_cov": [],
+        "sum_drop_cov": None,
+        "used_combos": [],
+        "debug_info": debug_info,
+        "unique_pas_ids": unique_pas_ids,
+    }
 
 
 def _assign_cluster_ids(
@@ -97,10 +129,11 @@ def evaluate_all_pas_usage_patterns(
             merge consecutive PAS into one cluster.  0 = no clustering.
 
     Returns:
-        Dict with keys pas_usage, f_stat, p_value, rna_drop_cov,
-        rna_sum_drop_cov, rna_monotone, used_combos, debug_info,
-        unique_pas_ids. Returns None if no patterns pass or the
-        segment is skipped.
+        Dict with keys status (one of the STATUS_* values), pas_usage
+        ({pas_id: usage}; empty unless status is "quantified"), f_stat
+        (best passing pattern; None for single-PAS and skipped
+        segments), drop_cov (per PAS, in unique_pas_ids order),
+        sum_drop_cov, used_combos, debug_info and unique_pas_ids.
     """
     coverage_arrays = [s["coverage"] for s in subsegments]
     pas_ids = [str(s["pas_id"]) for s in subsegments]
@@ -117,18 +150,9 @@ def evaluate_all_pas_usage_patterns(
                 "→ Assign usage = 0 to all PAS",
                 segment_id,
             )
-        zero_drops = [0.0] * len(unique_pas_ids)
-        return {
-            "pas_usage": {pid: 0.0 for pid in unique_pas_ids},
-            "f_stat": None,
-            "p_value": None,
-            "rna_drop_cov": zero_drops,
-            "rna_sum_drop_cov": 0.0,
-            "rna_monotone": 0,
-            "used_combos": [],
-            "debug_info": "All coverages zero, no PAS used.",
-            "unique_pas_ids": unique_pas_ids,
-        }
+        return _skipped_result(
+            STATUS_ZERO_COVERAGE, unique_pas_ids, "All coverages zero."
+        )
 
     # 2) Single-PAS segment: assign usage = 1 only when coverage drops
     # after the PAS.  A flat or rising trailing profile means the PAS is
@@ -140,26 +164,25 @@ def evaluate_all_pas_usage_patterns(
         mu = computed_means[idx]
         trailing_covs = [computed_means[j] for j in range(idx + 1, len(pas_ids))]
         trailing_mean = float(np.mean(trailing_covs)) if trailing_covs else 0.0
-        if mu > trailing_mean:
-            drop = mu - trailing_mean
-            usage, sum_drop, mono = 1.0, drop, 1
-        else:
-            usage, drop, sum_drop, mono = 0.0, 0.0, 0.0, 0
         if debug:
             logger.debug(
                 "DEBUG: [%s] Single PAS '%s', mean_cov=%.3f, "
-                "trailing_mean=%.3f → usage=%.3f",
-                segment_id, pid, mu, trailing_mean, usage,
+                "trailing_mean=%.3f",
+                segment_id, pid, mu, trailing_mean,
             )
+        if mu <= trailing_mean:
+            return _skipped_result(
+                STATUS_NO_DROP, unique_pas_ids, "Single-PAS segment; no drop."
+            )
+        drop = mu - trailing_mean
         return {
-            "pas_usage": {pid: usage},
+            "status": STATUS_QUANTIFIED,
+            "pas_usage": {pid: 1.0},
             "f_stat": None,
-            "p_value": None,
-            "rna_drop_cov": [drop],
-            "rna_sum_drop_cov": sum_drop,
-            "rna_monotone": mono,
+            "drop_cov": [drop],
+            "sum_drop_cov": drop,
             "used_combos": [],
-            "debug_info": "Single-PAS segment; forced usage.",
+            "debug_info": "Single-PAS segment; no F-test.",
             "unique_pas_ids": unique_pas_ids,
         }
 
@@ -170,7 +193,7 @@ def evaluate_all_pas_usage_patterns(
                 "DEBUG: [%s] No PAS found in this segment, skipping.",
                 segment_id,
             )
-        return None
+        return _skipped_result(STATUS_NO_PAS, unique_pas_ids)
 
     # Extract atlas_rpm and centre positions for each PAS (in PAS order).
     atlas_rpms: list[float] = []
@@ -238,7 +261,9 @@ def evaluate_all_pas_usage_patterns(
                 "only segments with %d or fewer are evaluated. Skipping.",
                 segment_id, m, max_pas_count,
             )
-        return None
+        return _skipped_result(
+            STATUS_TOO_MANY_PAS, unique_pas_ids, {"n_clusters": m}
+        )
 
     # 5) Evaluate every monotone cluster pattern via pruned DFS.
     #
@@ -311,17 +336,15 @@ def evaluate_all_pas_usage_patterns(
                 or np.isnan(ss_between)
             ):
                 f_stat_val = 0.0
-                p_val = None
             else:
                 f_stat_val = (ss_between / df_b) / (ss_within / df_w)
-                p_val = float(1 - f.cdf(f_stat_val, df_b, df_w))
             if debug:
                 logger.debug(
                     "DEBUG: Segment %s pattern %s: f_stat=%.3f",
                     segment_id, tuple(bits), f_stat_val,
                 )
             if f_stat_val >= f_stat_threshold:
-                combos_info.append((tuple(bits), f_stat_val, p_val))
+                combos_info.append((tuple(bits), f_stat_val))
             return
 
         # Option A: cut at cluster k (bit = 1).
@@ -349,7 +372,7 @@ def evaluate_all_pas_usage_patterns(
                 "threshold; skipping segment.",
                 segment_id,
             )
-        return None
+        return _skipped_result(STATUS_BELOW_F_THRESHOLD, unique_pas_ids)
 
     # 7) Compute the mathematical union (OR of all passing patterns) for
     # debug reporting, then derive the active pattern via greedy monotone
@@ -408,7 +431,7 @@ def evaluate_all_pas_usage_patterns(
     # Because each individual pattern is monotone (DFS guarantee), the
     # first (highest-F) pattern is always accepted.
     active_pattern: list[int] = [0] * m
-    for pat, _fval, _pval in sorted(
+    for pat, _fval in sorted(
         combos_info, key=lambda x: x[1], reverse=True
     ):
         candidate = [max(active_pattern[i], pat[i]) for i in range(m)]
@@ -465,7 +488,7 @@ def evaluate_all_pas_usage_patterns(
         (d / sum_union_drops if sum_union_drops > 0 else 0.0)
         for d in drop_per_pas
     ]
-    _, best_f, best_p = max(combos_info, key=lambda x: x[1])
+    best_f = max(f_val for _, f_val in combos_info)
 
     logger.debug(
         "DEBUG: Segment %s cluster_drops: %s", segment_id, cluster_drops,
@@ -477,70 +500,38 @@ def evaluate_all_pas_usage_patterns(
         "DEBUG: Segment %s final_mono: %s", segment_id, final_mono,
     )
 
+    used_combos = [
+        {"pattern": list(pat), "f_stat": f_val} for pat, f_val in combos_info
+    ]
+    debug_info = {
+        "threshold": f_stat_threshold,
+        "num_kept_combos": len(combos_info),
+        "n_original_pas": m_orig,
+        "n_clusters": n_clusters,
+        "cluster_assignments": cluster_id_per_pas,
+        "math_union_pattern": union_pattern,
+        "math_union_monotone": orig_union_mono,
+        "selected_pattern": active_pattern,
+    }
+    # No accepted cut, or no positive drop (only possible with an F
+    # threshold <= 0 on flat coverage): nothing to quantify.
+    if sum_union_drops <= 0:
+        result = _skipped_result(STATUS_NO_DROP, unique_pas_ids, debug_info)
+        result["used_combos"] = used_combos
+        return result
     return {
+        "status": STATUS_QUANTIFIED,
         "pas_usage": {
             pid: usage
             for pid, usage in zip(unique_pas_ids, usage_per_pas, strict=True)
         },
         "f_stat": best_f,
-        "p_value": best_p,
-        "rna_drop_cov": drop_per_pas,
-        "rna_sum_drop_cov": sum_union_drops,
-        "rna_monotone": final_mono,
-        "used_combos": [
-            {"pattern": list(pat), "f_stat": f_val, "p_value": p_val}
-            for pat, f_val, p_val in combos_info
-        ],
-        "debug_info": {
-            "threshold": f_stat_threshold,
-            "num_kept_combos": len(combos_info),
-            "n_original_pas": m_orig,
-            "n_clusters": n_clusters,
-            "cluster_assignments": cluster_id_per_pas,
-            "math_union_pattern": union_pattern,
-            "math_union_monotone": orig_union_mono,
-            "selected_pattern": active_pattern,
-        },
+        "drop_cov": drop_per_pas,
+        "sum_drop_cov": sum_union_drops,
+        "used_combos": used_combos,
+        "debug_info": debug_info,
         "unique_pas_ids": unique_pas_ids,
     }
-
-
-def compute_drops_and_usage(group):
-    """Compute coverage drops and RNA usage fractions for one segment.
-
-    Drop at position i is mean_cov[i] - mean_cov[i+1]; the last is 0.
-    Usage is each drop's share of the total drop.
-
-    Args:
-        group: DataFrame slice for one segment with subsegment_id,
-            mean_cov, and pas_id columns.
-
-    Returns:
-        Input DataFrame with added columns rna_drop_cov,
-        rna_sum_drop_cov, rna_monotone, rna_usage (None for ".").
-    """
-    group = group.sort_values("subsegment_id")
-    mean_covs = group["mean_cov"].values
-    pas_ids = group["pas_id"].astype(str).values
-
-    drops = [
-        mean_covs[i] - mean_covs[i + 1] for i in range(len(mean_covs) - 1)
-    ]
-    drops.append(0.0)
-    sum_drops = sum(drops)
-    mono = int(all(d > 0 for d in drops[:-1])) if sum_drops > 0 else 0
-
-    rna_usage = [
-        (drop / sum_drops if sum_drops > 0 else 0.0) if pid != "." else None
-        for drop, pid in zip(drops, pas_ids, strict=True)
-    ]
-
-    group["rna_drop_cov"] = drops
-    group["rna_sum_drop_cov"] = sum_drops
-    group["rna_monotone"] = mono
-    group["rna_usage"] = rna_usage
-
-    return group
 
 
 def process_segment(
@@ -592,7 +583,7 @@ def _read_coverage_batch(batch, bw_pos_path, bw_neg_path):
 
     Returns:
         List of dicts with gene_id, segment_id, subsegment_id, pas_id,
-        mean_cov, sum_squared_values, coverage.
+        mean_cov, coverage.
     """
     bw_pos = pyBigWig.open(bw_pos_path)
     bw_neg = pyBigWig.open(bw_neg_path)
@@ -610,7 +601,6 @@ def _read_coverage_batch(batch, bw_pos_path, bw_neg_path):
             coverage = np.array([])
 
         mean_cov = np.nanmean(coverage) if len(coverage) > 0 else 0.0
-        sum_squared = np.nansum(coverage**2) if len(coverage) > 0 else 0.0
         rows_out.append(
             {
                 "gene_id": row.gene_id,
@@ -618,7 +608,6 @@ def _read_coverage_batch(batch, bw_pos_path, bw_neg_path):
                 "subsegment_id": row.subsegment_id,
                 "pas_id": row.pas_id,
                 "mean_cov": mean_cov,
-                "sum_squared_values": sum_squared,
                 "coverage": coverage,
             }
         )
@@ -627,12 +616,27 @@ def _read_coverage_batch(batch, bw_pos_path, bw_neg_path):
     return rows_out
 
 
+# Columns of the per-PAS usage table and the per-segment table returned by
+# CalculateCoverages.evaluate_pas_usage_models.
+USAGE_COLUMNS = [
+    "gene_id",
+    "segment_id",
+    "subsegment_id",
+    "pas_id",
+    "mean_cov",
+    "drop_cov",
+    "sum_drop_cov",
+    "observed_usage",
+    "f_stat",
+]
+SEGMENT_COLUMNS = ["segment_id", "n_pas", "status", "f_stat", "sum_drop_cov"]
+
+
 class CalculateCoverages:
     """Compute per-sub-segment coverage metrics and PAS usage fractions.
 
-    Reads strand-specific BigWig tracks, evaluates PAS usage models via
-    monotone ANOVA F-statistics, and optionally enriches results with
-    per-segment expression ranks from a BAM file.
+    Reads strand-specific BigWig tracks and evaluates PAS usage models via
+    monotone ANOVA F-statistics.
 
     Attributes:
         coverage_bw_pos: Path to the positive-strand BigWig file.
@@ -715,8 +719,7 @@ class CalculateCoverages:
 
         Returns:
             DataFrame with one row per sub-segment and columns gene_id,
-            segment_id, subsegment_id, pas_id, mean_cov,
-            sum_squared_values, coverage.
+            segment_id, subsegment_id, pas_id, mean_cov, coverage.
         """
         self.check_bigwig_chroms(subsegments_df)
         rows = list(subsegments_df.itertuples(index=False))
@@ -777,117 +780,65 @@ class CalculateCoverages:
             cluster_distance: Forwarded to evaluate_all_pas_usage_patterns.
 
         Returns:
-            DataFrame with columns gene_id, segment_id, subsegment_id,
-            pas_id, mean_cov, sum_squared_values, rna_drop_cov,
-            rna_sum_drop_cov, rna_monotone, rna_usage, f_stat, p_value.
+            (usage_df, segment_df) tuple. usage_df has one row per PAS
+            of every "quantified" segment (columns USAGE_COLUMNS);
+            segment_df has one row per segment (columns
+            SEGMENT_COLUMNS), whatever its status.
         """
-        usage_rows = []
-        debug_rows = []
-
-        # Convert each group to a list of dicts up front to reduce
-        # per-process pickle overhead (DataFrame → list[dict]).
         grouped = [
             (seg_id, grp.to_dict("records"))
             for seg_id, grp in raw_cov_df.groupby("segment_id", sort=False)
         ]
-
+        func = partial(
+            process_segment,
+            debug=debug,
+            max_pas_count=max_pas_count,
+            f_stat_threshold=f_stat_threshold,
+            cluster_distance=cluster_distance,
+        )
         if n_procs > 1:
             with concurrent.futures.ProcessPoolExecutor(
                 max_workers=n_procs
             ) as executor:
-                func = partial(
-                    process_segment,
-                    debug=debug,
-                    max_pas_count=max_pas_count,
-                    f_stat_threshold=f_stat_threshold,
-                    cluster_distance=cluster_distance,
-                )
-                for segment_id, subsegments, result in executor.map(
-                    func, grouped
-                ):
-                    if not result:
-                        continue
-                    uids = result["unique_pas_ids"]
-                    for pid, usage in result["pas_usage"].items():
-                        drop_idx = uids.index(pid)
-                        for s in subsegments:
-                            if str(s["pas_id"]) == pid:
-                                usage_rows.append(
-                                    {
-                                        "gene_id": s["gene_id"],
-                                        "segment_id": s["segment_id"],
-                                        "subsegment_id": s["subsegment_id"],
-                                        "pas_id": pid,
-                                        "mean_cov": s["mean_cov"],
-                                        "sum_squared_values": s[
-                                            "sum_squared_values"
-                                        ],
-                                        "rna_drop_cov": result["rna_drop_cov"][
-                                            drop_idx
-                                        ],
-                                        "rna_sum_drop_cov": result[
-                                            "rna_sum_drop_cov"
-                                        ],
-                                        "rna_monotone": result["rna_monotone"],
-                                        "rna_usage": usage,
-                                        "f_stat": result["f_stat"],
-                                        "p_value": result["p_value"],
-                                    }
-                                )
-                                break
-                    debug_rows.append(
-                        {
-                            "segment_id": segment_id,
-                            "used_combos": result["used_combos"],
-                            "debug_info": result["debug_info"],
-                        }
-                    )
+                results = list(executor.map(func, grouped))
         else:
-            for segment_id, subsegments in grouped:
-                logger.debug("DEBUG: Evaluating segment %s", segment_id)
-                result = evaluate_all_pas_usage_patterns(
-                    subsegments,
-                    segment_id,
-                    debug=debug,
-                    max_pas_count=max_pas_count,
-                    f_stat_threshold=f_stat_threshold,
-                    cluster_distance=cluster_distance,
-                )
-                if not result:
-                    continue
-                uids = result["unique_pas_ids"]
-                for pid, usage in result["pas_usage"].items():
-                    drop_idx = uids.index(pid)
-                    for s in subsegments:
-                        if str(s["pas_id"]) == pid:
-                            usage_rows.append(
-                                {
-                                    "gene_id": s["gene_id"],
-                                    "segment_id": s["segment_id"],
-                                    "subsegment_id": s["subsegment_id"],
-                                    "pas_id": pid,
-                                    "mean_cov": s["mean_cov"],
-                                    "sum_squared_values": s[
-                                        "sum_squared_values"
-                                    ],
-                                    "rna_drop_cov": result["rna_drop_cov"][
-                                        drop_idx
-                                    ],
-                                    "rna_sum_drop_cov": result[
-                                        "rna_sum_drop_cov"
-                                    ],
-                                    "rna_monotone": result["rna_monotone"],
-                                    "rna_usage": usage,
-                                    "f_stat": result["f_stat"],
-                                    "p_value": result["p_value"],
-                                }
-                            )
-                            break
-                debug_rows.append(
+            results = [func(g) for g in grouped]
+
+        usage_rows = []
+        segment_rows = []
+        debug_rows = []
+        for segment_id, subsegments, result in results:
+            segment_rows.append(
+                {
+                    "segment_id": segment_id,
+                    "n_pas": len(result["unique_pas_ids"]),
+                    "status": result["status"],
+                    "f_stat": result["f_stat"],
+                    "sum_drop_cov": result["sum_drop_cov"],
+                }
+            )
+            debug_rows.append(
+                {
+                    "segment_id": segment_id,
+                    "status": result["status"],
+                    "used_combos": result["used_combos"],
+                    "debug_info": result["debug_info"],
+                }
+            )
+            uids = result["unique_pas_ids"]
+            for pid, usage in result["pas_usage"].items():
+                s = next(s for s in subsegments if str(s["pas_id"]) == pid)
+                usage_rows.append(
                     {
+                        "gene_id": s["gene_id"],
                         "segment_id": segment_id,
-                        "used_combos": result["used_combos"],
-                        "debug_info": result["debug_info"],
+                        "subsegment_id": s["subsegment_id"],
+                        "pas_id": pid,
+                        "mean_cov": s["mean_cov"],
+                        "drop_cov": result["drop_cov"][uids.index(pid)],
+                        "sum_drop_cov": result["sum_drop_cov"],
+                        "observed_usage": usage,
+                        "f_stat": result["f_stat"],
                     }
                 )
 
@@ -895,22 +846,11 @@ class CalculateCoverages:
             with open(output_tsv_debug, "w") as fh:
                 json.dump(debug_rows, fh, indent=4, default=json_serial)
 
-        cols = [
-            "gene_id",
-            "segment_id",
-            "subsegment_id",
-            "pas_id",
-            "mean_cov",
-            "sum_squared_values",
-            "rna_drop_cov",
-            "rna_sum_drop_cov",
-            "rna_monotone",
-            "rna_usage",
-            "f_stat",
-            "p_value",
-        ]
-        usage_df = pd.DataFrame(usage_rows)
-        return usage_df.reindex(columns=cols)
+        usage_df = pd.DataFrame(usage_rows).reindex(columns=USAGE_COLUMNS)
+        segment_df = pd.DataFrame(segment_rows).reindex(
+            columns=SEGMENT_COLUMNS
+        )
+        return usage_df, segment_df
 
     def run(
         self,
@@ -941,7 +881,8 @@ class CalculateCoverages:
                 0 = no clustering.
 
         Returns:
-            (raw_cov_slim, usage_df) tuple.
+            (raw_cov_slim, usage_df, segment_df) tuple; see
+            evaluate_pas_usage_models for the last two.
         """
         start_time = time.time()
 
@@ -981,7 +922,7 @@ class CalculateCoverages:
             if f_stat_threshold is not None
             else self.f_stat_threshold
         )
-        refined_usage_df = self.evaluate_pas_usage_models(
+        usage_df, segment_df = self.evaluate_pas_usage_models(
             raw_cov_df,
             output_debug_json,
             n_procs=n_threads,
@@ -1001,4 +942,4 @@ class CalculateCoverages:
         logger.info("PAS usage evaluation complete.")
         logger.info("Total runtime: %.2f seconds", end_time - start_time)
 
-        return raw_cov_slim, refined_usage_df
+        return raw_cov_slim, usage_df, segment_df
