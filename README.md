@@ -121,7 +121,7 @@ Contributions are welcome! Please see the contributing guidelines for more infor
 
 ## License
 
-GNU General Public License v2.0
+MIT License — see [LICENSE](LICENSE).
 
-[badge-license]: <https://img.shields.io/badge/License-GPL_v2-blue.svg>
-[badge-url-license]: <https://www.gnu.org/licenses/old-licenses/gpl-2.0.en.html>
+[badge-license]: <https://img.shields.io/badge/License-MIT-blue.svg>
+[badge-url-license]: <LICENSE>

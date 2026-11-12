@@ -325,7 +325,7 @@ def main() -> None:
         action="version",
         version=(
             f"PAQR3 v{__version__}, "
-            "(c) 2025 by Zavolab (zavolab-biozentrum@unibas.ch)"
+            "(c) 2026 Zavolan Lab (zavolab-biozentrum@unibas.ch)"
         ),
     )
 

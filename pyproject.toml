@@ -1,0 +1,64 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "paqr3"
+dynamic = ["version"]
+description = "Quantification of poly(A) site usage from standard RNA-Seq coverage data."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Máté Balajti", email = "mate.balajti@unibas.ch" }]
+maintainers = [{ name = "Máté Balajti", email = "mate.balajti@unibas.ch" }]
+requires-python = ">=3.10"
+dependencies = [
+    "gtfparse>=2.0",
+    "intervaltree",
+    "numpy>=1.20",
+    "pandas>=1.5",
+    "pybedtools",
+    "pyBigWig",
+    "scipy>=1.7",
+]
+keywords = ["bioinformatics", "polyadenylation", "poly(A) site", "RNA-Seq", "quantification"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Science/Research",
+    "Natural Language :: English",
+    "Operating System :: POSIX",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+
+[project.optional-dependencies]
+dev = ["coverage>=5.3", "mypy", "pytest>=6.1", "ruff"]
+
+[project.scripts]
+paqr3 = "paqr3.cli:main"
+
+[project.urls]
+Repository = "https://github.com/zavolanlab/PAQR3"
+Issues = "https://github.com/zavolanlab/PAQR3/issues"
+
+[tool.setuptools.dynamic]
+version = { attr = "paqr3.version.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["paqr3*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"
+
+[tool.coverage.run]
+source = ["paqr3"]
+omit = ["paqr3/version.py"]
+
+[tool.ruff]
+line-length = 79
+target-version = "py310"
+
+[tool.ruff.lint]
+# pycodestyle errors, pyflakes, import sorting, bugbear, pyupgrade.
+select = ["E4", "E7", "E9", "F", "I", "B", "UP"]
