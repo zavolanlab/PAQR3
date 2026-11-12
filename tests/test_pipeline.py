@@ -1,7 +1,8 @@
-"""Unit tests for paqr3.pipeline (PAQR3 class and helpers)."""
+"""End-to-end tests of paqr3.pipeline on the synthetic data set."""
 
-import gzip
-import os
+import contextlib
+import json
+import shutil
 from unittest.mock import patch
 
 import pandas as pd
@@ -10,714 +11,285 @@ import pytest
 
 from paqr3.pipeline import (
     PAQR3,
-    _diagnose_bigwig_overlap,
-    _load_chrom_sizes,
     _resolve_emit,
     _write_bigwig,
-    _write_tsv,
+    read_segments_tsv,
 )
-
-# ---------------------------------------------------------------------------
-# _resolve_emit
-# ---------------------------------------------------------------------------
-
-
-class TestResolveEmit:
-    def test_none_returns_empty_set(self):
-        assert _resolve_emit(None) == set()
-
-    def test_empty_list_returns_empty_set(self):
-        assert _resolve_emit([]) == set()
-
-    def test_single_mode_passed_through(self):
-        assert _resolve_emit(["mean_cov"]) == {"mean_cov"}
-
-    def test_multiple_modes(self):
-        assert _resolve_emit(["mean_cov", "observed"]) == {"mean_cov", "observed"}
-
-    def test_all_expands_to_bw_modes(self):
-        result = _resolve_emit(["all"])
-        assert result == {"mean_cov", "observed", "posterior", "atlas"}
-
-    def test_debug_expands_to_all_plus_debug_tokens(self):
-        result = _resolve_emit(["debug"])
-        assert "mean_cov" in result
-        assert "observed" in result
-        assert "posterior" in result
-        assert "atlas" in result
-        assert "debug_json" in result
-        assert "debug" in result
-
-    def test_all_and_extra_token(self):
-        result = _resolve_emit(["all", "debug_json"])
-        assert "debug_json" in result
-        assert "mean_cov" in result
-
-    def test_debug_is_superset_of_all(self):
-        all_result = _resolve_emit(["all"])
-        debug_result = _resolve_emit(["debug"])
-        assert all_result.issubset(debug_result)
-
-
-# ---------------------------------------------------------------------------
-# _load_chrom_sizes
-# ---------------------------------------------------------------------------
-
-
-class TestLoadChromSizes:
-    def test_basic_parsing(self, tmp_path):
-        path = str(tmp_path / "chrom.sizes")
-        with open(path, "w") as fh:
-            fh.write("chr1\t248956422\n")
-            fh.write("chr2\t242193529\n")
-        sizes = _load_chrom_sizes(path)
-        assert sizes == {"chr1": 248956422, "chr2": 242193529}
-
-    def test_blank_lines_skipped(self, tmp_path):
-        path = str(tmp_path / "chrom.sizes")
-        with open(path, "w") as fh:
-            fh.write("chr1\t100\n\nchr2\t200\n")
-        sizes = _load_chrom_sizes(path)
-        assert len(sizes) == 2
-
-    def test_returns_int_values(self, tmp_path):
-        path = str(tmp_path / "chrom.sizes")
-        with open(path, "w") as fh:
-            fh.write("chr1\t1000\n")
-        sizes = _load_chrom_sizes(path)
-        assert isinstance(sizes["chr1"], int)
-
-
-# ---------------------------------------------------------------------------
-# _write_tsv
-# ---------------------------------------------------------------------------
-
-
-class TestWriteTsv:
-    def _sample_df(self):
-        return pd.DataFrame({"a": [1, 2], "b": ["x", "y"]})
-
-    def test_plain_tsv_written(self, tmp_path):
-        path = str(tmp_path / "out.tsv")
-        _write_tsv(self._sample_df(), path, compress=False)
-        assert os.path.exists(path)
-        df = pd.read_csv(path, sep="\t")
-        assert list(df.columns) == ["a", "b"]
-        assert len(df) == 2
-
-    def test_gzip_tsv_written(self, tmp_path):
-        path = str(tmp_path / "out.tsv.gz")
-        _write_tsv(self._sample_df(), path, compress=True)
-        assert os.path.exists(path)
-        with gzip.open(path, "rt") as fh:
-            header = fh.readline().strip()
-        assert header == "a\tb"
-
-    def test_plain_tsv_correct_content(self, tmp_path):
-        df = pd.DataFrame({"chr": ["chr1"], "start": [100], "end": [200]})
-        path = str(tmp_path / "out.tsv")
-        _write_tsv(df, path, compress=False)
-        result = pd.read_csv(path, sep="\t")
-        pd.testing.assert_frame_equal(result, df)
-
-
-# ---------------------------------------------------------------------------
-# PAQR3 helper methods
-# ---------------------------------------------------------------------------
-
-
-class TestPAQR3Helpers:
-    def _make_paqr3(self, bw_pos="sample.pos.bw", **kwargs):
-        return PAQR3(
-            annotation_file=kwargs.get("annotation_file", ""),
-            pas_atlas_file=kwargs.get("pas_atlas_file", ""),
-            coverage_bw_pos=bw_pos,
-            coverage_bw_neg=kwargs.get("bw_neg", "sample.neg.bw"),
-            output_dir=kwargs.get("output_dir", "/tmp"),
-            downstream_exon_extension=200,
-            max_pas_count=10,
-        )
-
-    def test_sample_name_from_bw_pos(self):
-        paqr3 = self._make_paqr3("my_sample.positive.bw")
-        assert paqr3._sample_name() == "my_sample"
-
-    def test_sample_name_stops_at_first_dot(self):
-        paqr3 = self._make_paqr3("SRR12345.chr1.bw")
-        assert paqr3._sample_name() == "SRR12345"
-
-    def test_make_results_dir_creates_directory(self, tmp_path):
-        paqr3 = self._make_paqr3(output_dir=str(tmp_path))
-        results_dir = paqr3._make_results_dir("my_sample")
-        assert os.path.isdir(results_dir)
-        assert results_dir.endswith("my_sample_results")
-
-
-# ---------------------------------------------------------------------------
-# PAQR3.run_segment on real test data
-# ---------------------------------------------------------------------------
-
-
-class TestRunSegment:
-    def test_writes_segments_tsv(self, tmp_path, test_gtf, test_atlas):
-        paqr3 = PAQR3(
-            annotation_file=test_gtf,
-            pas_atlas_file=test_atlas,
-            coverage_bw_pos="",
-            coverage_bw_neg="",
-            output_dir=str(tmp_path),
-            downstream_exon_extension=200,
-            max_pas_count=10,
-        )
-        out = paqr3.run_segment()
-        assert os.path.exists(out)
-        assert out.endswith("output_segments.tsv")
-
-    def test_segments_tsv_has_required_columns(self, tmp_path, test_gtf, test_atlas):
-        paqr3 = PAQR3(
-            annotation_file=test_gtf,
-            pas_atlas_file=test_atlas,
-            coverage_bw_pos="",
-            coverage_bw_neg="",
-            output_dir=str(tmp_path),
-            downstream_exon_extension=200,
-            max_pas_count=10,
-        )
-        out = paqr3.run_segment()
-        df = pd.read_csv(out, sep="\t")
-        for col in (
-            "chr", "start", "end", "subsegment_id",
-            "strand", "pas_id", "atlas_rpm",
-        ):
-            assert col in df.columns
-
-    def test_returns_path_string(self, tmp_path, test_gtf, test_atlas):
-        paqr3 = PAQR3(
-            annotation_file=test_gtf,
-            pas_atlas_file=test_atlas,
-            coverage_bw_pos="",
-            coverage_bw_neg="",
-            output_dir=str(tmp_path),
-            downstream_exon_extension=200,
-            max_pas_count=10,
-        )
-        result = paqr3.run_segment()
-        assert isinstance(result, str)
-
-
-# ---------------------------------------------------------------------------
-# PAQR3.run_quant on real test data
-# ---------------------------------------------------------------------------
-
-
-class TestRunQuant:
-    @pytest.fixture(scope="class")
-    def segments_tsv(self, tmp_path_factory, test_gtf, test_atlas):
-        out_dir = tmp_path_factory.mktemp("seg")
-        paqr3 = PAQR3(
-            annotation_file=test_gtf,
-            pas_atlas_file=test_atlas,
-            coverage_bw_pos="",
-            coverage_bw_neg="",
-            output_dir=str(out_dir),
-            downstream_exon_extension=200,
-            max_pas_count=10,
-        )
-        return paqr3.run_segment()
-
-    def test_writes_three_output_tsvs(
-        self, tmp_path, segments_tsv, test_bw_pos, test_bw_neg
-    ):
-        paqr3 = PAQR3(
-            annotation_file="",
-            pas_atlas_file="",
-            coverage_bw_pos=test_bw_pos,
-            coverage_bw_neg=test_bw_neg,
-            output_dir=str(tmp_path),
-            downstream_exon_extension=200,
-            max_pas_count=10,
-            use_gzip=False,
-        )
-        paqr3.run_quant(segments_tsv, sample_name="test_sample")
-        results_dir = tmp_path / "test_sample_results"
-        assert (results_dir / "test_sample_segment_results.tsv").exists()
-        assert (results_dir / "test_sample_subsegment_results.tsv").exists()
-        assert (results_dir / "test_sample_pas_results.tsv").exists()
-
-    def test_segment_results_columns(
-        self, tmp_path, segments_tsv, test_bw_pos, test_bw_neg
-    ):
-        paqr3 = PAQR3(
-            annotation_file="",
-            pas_atlas_file="",
-            coverage_bw_pos=test_bw_pos,
-            coverage_bw_neg=test_bw_neg,
-            output_dir=str(tmp_path),
-            downstream_exon_extension=200,
-            max_pas_count=10,
-            use_gzip=False,
-        )
-        paqr3.run_quant(segments_tsv, sample_name="test_sample")
-        df = pd.read_csv(
-            tmp_path / "test_sample_results" / "test_sample_segment_results.tsv",
-            sep="\t",
-        )
-        assert list(df.columns) == [
-            "chr", "start", "end", "strand", "segment_id",
-            "n_pas", "status", "f_stat", "sum_drop_cov",
-        ]
-
-    def test_subsegment_results_columns(
-        self, tmp_path, segments_tsv, test_bw_pos, test_bw_neg
-    ):
-        paqr3 = PAQR3(
-            annotation_file="",
-            pas_atlas_file="",
-            coverage_bw_pos=test_bw_pos,
-            coverage_bw_neg=test_bw_neg,
-            output_dir=str(tmp_path),
-            downstream_exon_extension=200,
-            max_pas_count=10,
-            use_gzip=False,
-        )
-        paqr3.run_quant(segments_tsv, sample_name="test_sample")
-        df = pd.read_csv(
-            tmp_path / "test_sample_results" / "test_sample_subsegment_results.tsv",
-            sep="\t",
-        )
-        for col in ("chr", "start", "end", "strand", "subsegment_id", "pas_id",
-                    "mean_cov", "atlas_rpm", "observed_rpm", "posterior_rpm"):
-            assert col in df.columns
-
-    def test_pas_results_columns(
-        self, tmp_path, segments_tsv, test_bw_pos, test_bw_neg
-    ):
-        paqr3 = PAQR3(
-            annotation_file="",
-            pas_atlas_file="",
-            coverage_bw_pos=test_bw_pos,
-            coverage_bw_neg=test_bw_neg,
-            output_dir=str(tmp_path),
-            downstream_exon_extension=200,
-            max_pas_count=10,
-            use_gzip=False,
-        )
-        paqr3.run_quant(segments_tsv, sample_name="test_sample")
-        df = pd.read_csv(
-            tmp_path / "test_sample_results" / "test_sample_pas_results.tsv",
-            sep="\t",
-        )
-        for col in ("chr", "start", "end", "strand", "pas_id", "subsegment_id",
-                    "atlas_usage", "observed_usage", "posterior_usage",
-                    "gene_level_usage"):
-            assert col in df.columns
-
-    def test_mismatched_bw_stems_raises(
-        self, tmp_path, segments_tsv, test_bw_pos, test_bw_neg
-    ):
-        paqr3 = PAQR3(
-            annotation_file="",
-            pas_atlas_file="",
-            coverage_bw_pos=test_bw_pos,
-            coverage_bw_neg="different_name.bw",
-            output_dir=str(tmp_path),
-            downstream_exon_extension=200,
-            max_pas_count=10,
-        )
-        with pytest.raises(ValueError, match="sample name"):
-            paqr3.run_quant(segments_tsv)
-
-
-# ---------------------------------------------------------------------------
-# PAQR3.run_full on real test data
-# ---------------------------------------------------------------------------
-
-
-class TestRunFull:
-    def test_writes_three_output_tsvs(
-        self, tmp_path, test_gtf, test_atlas, test_bw_pos, test_bw_neg
-    ):
-        paqr3 = PAQR3(
-            annotation_file=test_gtf,
-            pas_atlas_file=test_atlas,
-            coverage_bw_pos=test_bw_pos,
-            coverage_bw_neg=test_bw_neg,
-            output_dir=str(tmp_path),
-            downstream_exon_extension=200,
-            max_pas_count=10,
-            use_gzip=False,
-        )
-        paqr3.run_full(sample_name="test_sample")
-        results_dir = tmp_path / "test_sample_results"
-        assert (results_dir / "test_sample_segment_results.tsv").exists()
-        assert (results_dir / "test_sample_subsegment_results.tsv").exists()
-        assert (results_dir / "test_sample_pas_results.tsv").exists()
-
-    def test_no_intermediate_segments_tsv(
-        self, tmp_path, test_gtf, test_atlas, test_bw_pos, test_bw_neg
-    ):
-        paqr3 = PAQR3(
-            annotation_file=test_gtf,
-            pas_atlas_file=test_atlas,
-            coverage_bw_pos=test_bw_pos,
-            coverage_bw_neg=test_bw_neg,
-            output_dir=str(tmp_path),
-            downstream_exon_extension=200,
-            max_pas_count=10,
-            use_gzip=False,
-        )
-        paqr3.run_full(sample_name="test_sample")
-        # run_full must NOT write output_segments.tsv to output_dir
-        assert not (tmp_path / "output_segments.tsv").exists()
-
-    def test_gzip_output(
-        self, tmp_path, test_gtf, test_atlas, test_bw_pos, test_bw_neg
-    ):
-        paqr3 = PAQR3(
-            annotation_file=test_gtf,
-            pas_atlas_file=test_atlas,
-            coverage_bw_pos=test_bw_pos,
-            coverage_bw_neg=test_bw_neg,
-            output_dir=str(tmp_path),
-            downstream_exon_extension=200,
-            max_pas_count=10,
-            use_gzip=True,
-        )
-        paqr3.run_full(sample_name="test_sample")
-        results_dir = tmp_path / "test_sample_results"
-        assert (results_dir / "test_sample_pas_results.tsv.gz").exists()
-
-    def test_inferred_sample_name_from_stems(
-        self, tmp_path, test_gtf, test_atlas, test_bw_pos, test_bw_neg
-    ):
-        paqr3 = PAQR3(
-            annotation_file=test_gtf,
-            pas_atlas_file=test_atlas,
-            coverage_bw_pos=test_bw_pos,
-            coverage_bw_neg=test_bw_neg,
-            output_dir=str(tmp_path),
-            downstream_exon_extension=200,
-            max_pas_count=10,
-            use_gzip=False,
-        )
-        paqr3.run_full()  # no sample_name → inferred from BigWig stem
-        results_dir = tmp_path / "test_data_results"
-        assert results_dir.exists()
-
-    def test_mismatched_stems_raises(
-        self, tmp_path, test_gtf, test_atlas, test_bw_pos
-    ):
-        paqr3 = PAQR3(
-            annotation_file=test_gtf,
-            pas_atlas_file=test_atlas,
-            coverage_bw_pos=test_bw_pos,
-            coverage_bw_neg="different_name.bw",
-            output_dir=str(tmp_path),
-            downstream_exon_extension=200,
-            max_pas_count=10,
-        )
-        with pytest.raises(ValueError, match="sample name"):
-            paqr3.run_full()
-
-
-# ---------------------------------------------------------------------------
-# _write_tsv gzip fallback (lines 98-99)
-# ---------------------------------------------------------------------------
-
-
-class TestWriteTsvGzipFallback:
-    def test_fallback_to_stdlib_gzip(self, tmp_path):
-        df = pd.DataFrame({"x": [1], "y": ["a"]})
-        path = str(tmp_path / "out.tsv.gz")
-        with patch("paqr3.pipeline.shutil.which", return_value=None):
-            _write_tsv(df, path, compress=True)
-        with gzip.open(path, "rt") as fh:
-            header = fh.readline().strip()
-        assert header == "x\ty"
-
-
-# ---------------------------------------------------------------------------
-# _write_bigwig (lines 119-139)
-# ---------------------------------------------------------------------------
-
-
-class TestWriteBigwig:
-    def test_empty_df_not_written(self, tmp_path):
-        df = pd.DataFrame({
-            "chrom": ["chr1"],
-            "start": [100],
-            "end": [200],
-            "val": [float("nan")],
-        })
-        path = str(tmp_path / "out.bw")
-        _write_bigwig(df, "val", {"chr1": 1000}, path)
-        assert not os.path.exists(path)
-
-    def test_nonempty_df_written(self, tmp_path):
-        df = pd.DataFrame({
-            "chrom": ["chr1"],
-            "start": [100],
-            "end": [200],
-            "val": [5.0],
-        })
-        path = str(tmp_path / "out.bw")
-        _write_bigwig(df, "val", {"chr1": 1000}, path)
-        assert os.path.exists(path)
-        bw = pyBigWig.open(path)
-        assert bw.stats("chr1", 100, 200)[0] == pytest.approx(5.0)
-        bw.close()
-
-    def test_overlapping_entries_raise_and_log(self, tmp_path, caplog):
-        """Overlapping intervals trigger diagnostic logging then re-raise."""
-        import logging
-        df = pd.DataFrame({
-            "chrom": ["chr1", "chr1"],
-            "start": [100, 150],
-            "end": [200, 250],
-            "val": [1.0, 2.0],
-        })
-        path = str(tmp_path / "overlap.bw")
-        with caplog.at_level(logging.ERROR, logger="paqr3.pipeline"):
-            with pytest.raises(RuntimeError):
-                _write_bigwig(df, "val", {"chr1": 1000}, path)
-        assert any("overlaps previous entry" in r.message for r in caplog.records)
-
-
-class TestDiagnoseBigwigOverlap:
-    def test_overlap_logged(self, caplog):
-        import logging
-        with caplog.at_level(logging.ERROR, logger="paqr3.pipeline"):
-            _diagnose_bigwig_overlap(
-                "chr1",
-                starts=[100, 150],
-                ends=[200, 250],
-                values=[1.0, 2.0],
-                chrom_sizes={"chr1": 1000},
-                path="test.bw",
-            )
-        assert any("overlaps previous entry" in r.message for r in caplog.records)
-
-    def test_zero_length_logged(self, caplog):
-        import logging
-        with caplog.at_level(logging.ERROR, logger="paqr3.pipeline"):
-            _diagnose_bigwig_overlap(
-                "chr1",
-                starts=[100],
-                ends=[100],
-                values=[1.0],
-                chrom_sizes={"chr1": 1000},
-                path="test.bw",
-            )
-        assert any("zero/negative length" in r.message for r in caplog.records)
-
-    def test_exceeds_chrom_size_logged(self, caplog):
-        import logging
-        with caplog.at_level(logging.ERROR, logger="paqr3.pipeline"):
-            _diagnose_bigwig_overlap(
-                "chr1",
-                starts=[900],
-                ends=[1100],
-                values=[1.0],
-                chrom_sizes={"chr1": 1000},
-                path="test.bw",
-            )
-        assert any("exceeds chrom size" in r.message for r in caplog.records)
-
-    def test_many_violations_truncated(self, caplog):
-        """More than MAX_REPORT violations shows a 'more violations' message."""
-        import logging
-        # 10 overlapping entries all starting at 0
-        starts = [0] * 10
-        ends = [100] * 10
-        values = [float(i) for i in range(10)]
-        with caplog.at_level(logging.ERROR, logger="paqr3.pipeline"):
-            _diagnose_bigwig_overlap(
-                "chr1", starts, ends, values, {"chr1": 1000}, "test.bw"
-            )
-        assert any("more violation" in r.message for r in caplog.records)
-
-    def test_no_chrom_size_skips_boundary_check(self, caplog):
-        """When chrom is not in chrom_sizes, no boundary violation is logged."""
-        import logging
-        with caplog.at_level(logging.ERROR, logger="paqr3.pipeline"):
-            _diagnose_bigwig_overlap(
-                "chrX",
-                starts=[100],
-                ends=[9999],
-                values=[1.0],
-                chrom_sizes={},
-                path="test.bw",
-            )
-        assert not any("exceeds chrom size" in r.message for r in caplog.records)
-
-
-# ---------------------------------------------------------------------------
-# _emit_bigwigs + run_quant inferred sample name + pas_coords=None
-# (lines 211-232, 288, 465, 507)
-# ---------------------------------------------------------------------------
-
-
-class TestRunQuantExtra:
-    @pytest.fixture(scope="class")
-    def segments_tsv(self, tmp_path_factory, test_gtf, test_atlas):
-        out_dir = tmp_path_factory.mktemp("seg2")
-        paqr3 = PAQR3(
-            annotation_file=test_gtf,
-            pas_atlas_file=test_atlas,
-            coverage_bw_pos="",
-            coverage_bw_neg="",
-            output_dir=str(out_dir),
-            downstream_exon_extension=200,
-            max_pas_count=10,
-        )
-        return paqr3.run_segment()
-
-    def test_inferred_sample_name(
-        self, tmp_path, segments_tsv, test_bw_pos, test_bw_neg
-    ):
-        paqr3 = PAQR3(
-            annotation_file="",
-            pas_atlas_file="",
-            coverage_bw_pos=test_bw_pos,
-            coverage_bw_neg=test_bw_neg,
-            output_dir=str(tmp_path),
-            downstream_exon_extension=200,
-            max_pas_count=10,
-            use_gzip=False,
-        )
-        paqr3.run_quant(segments_tsv)  # no sample_name
-        assert (tmp_path / "test_data_results").exists()
-
-    def test_run_quant_old_segments_tsv_raises(
-        self, tmp_path, segments_tsv, test_bw_pos, test_bw_neg
-    ):
-        seg_df = pd.read_csv(segments_tsv, sep="\t")
-        no_coords = str(tmp_path / "no_coords.tsv")
-        seg_df.drop(
-            columns=["pas_start", "pas_end"], errors="ignore"
-        ).to_csv(no_coords, sep="\t", index=False)
-
-        paqr3 = PAQR3(
-            annotation_file="",
-            pas_atlas_file="",
-            coverage_bw_pos=test_bw_pos,
-            coverage_bw_neg=test_bw_neg,
-            output_dir=str(tmp_path),
-            downstream_exon_extension=200,
-            max_pas_count=10,
-            use_gzip=False,
-        )
-        with pytest.raises(ValueError, match="pas_start, pas_end"):
-            paqr3.run_quant(no_coords, sample_name="noseg_sample")
-
-    def _chr_sizes_path(self, tmp_path, bw_path):
-        bw = pyBigWig.open(bw_path)
-        chroms = bw.chroms()
-        bw.close()
-        path = str(tmp_path / "chrom.sizes")
-        with open(path, "w") as fh:
-            for chrom, size in chroms.items():
-                fh.write(f"{chrom}\t{size}\n")
-        return path
-
-    def test_emit_bigwigs_mean_cov(
-        self, tmp_path, segments_tsv, test_bw_pos, test_bw_neg
-    ):
-        chr_sizes_path = self._chr_sizes_path(tmp_path, test_bw_pos)
-        paqr3 = PAQR3(
-            annotation_file="",
-            pas_atlas_file="",
-            coverage_bw_pos=test_bw_pos,
-            coverage_bw_neg=test_bw_neg,
-            output_dir=str(tmp_path),
-            downstream_exon_extension=200,
-            max_pas_count=10,
-            emit=["mean_cov"],
-            chr_sizes_file=chr_sizes_path,
-            use_gzip=False,
-        )
-        paqr3.run_quant(segments_tsv, sample_name="bw_sample")
-        results_dir = tmp_path / "bw_sample_results"
-        assert (
-            (results_dir / "bw_sample_mean_cov.pos.bw").exists()
-            or (results_dir / "bw_sample_mean_cov.neg.bw").exists()
-        )
-
-    def test_emit_bigwigs_observed_uses_pas_coords(
-        self, tmp_path, segments_tsv, test_bw_pos, test_bw_neg
-    ):
-        # emit="observed" uses coord_type="pas" → line 223 in _emit_bigwigs
-        chr_sizes_path = self._chr_sizes_path(tmp_path, test_bw_pos)
-        paqr3 = PAQR3(
-            annotation_file="",
-            pas_atlas_file="",
-            coverage_bw_pos=test_bw_pos,
-            coverage_bw_neg=test_bw_neg,
-            output_dir=str(tmp_path),
-            downstream_exon_extension=200,
-            max_pas_count=10,
-            emit=["observed"],
-            chr_sizes_file=chr_sizes_path,
-            use_gzip=False,
-        )
-        paqr3.run_quant(segments_tsv, sample_name="obs_sample")
-        # BigWig may or may not exist depending on whether any PAS pass,
-        # but the code path (line 223) must be executed without error.
-
-
-# ---------------------------------------------------------------------------
-# `paqr3 full` must give exactly the same results as `segment` + `quant`
-# ---------------------------------------------------------------------------
+from tests.conftest import EXPECTED_STATUS
+
+TABLES = ("segment", "subsegment", "pas")
+QUANTIFIED_PAS = {
+    "plus_pair_a", "plus_pair_b", "plus_distal",
+    "minus_pair_a", "minus_pair_b", "minus_distal",
+    "single_b", "multi_ale", "multi_te_a", "multi_te_b",
+}
+
+
+def _paqr3(data, out_dir, **kwargs) -> PAQR3:
+    kwargs.setdefault("max_pas_count", 2)  # makes gene_many "too_many_pas"
+    kwargs.setdefault("use_gzip", False)
+    return PAQR3(
+        annotation_file=data["gtf"],
+        pas_atlas_file=data["atlas"],
+        coverage_bw_pos=data["bw_pos"],
+        coverage_bw_neg=data["bw_neg"],
+        output_dir=str(out_dir),
+        downstream_exon_extension=200,
+        **kwargs,
+    )
+
+
+def _read(results_dir, sample, table, ext=".tsv") -> pd.DataFrame:
+    return pd.read_csv(
+        results_dir / f"{sample}_{table}_results{ext}", sep="\t"
+    )
 
 
 @pytest.fixture(scope="module")
-def results(tmp_path_factory, synthetic_data):
-    """Outputs of `segment` + `quant` ("split") and `full` on the
-    synthetic data set."""
-    s = synthetic_data
-    out: dict[str, dict[str, pd.DataFrame]] = {}
-    for mode in ("split", "full"):
-        out_dir = tmp_path_factory.mktemp(mode)
-        paqr3 = PAQR3(
-            annotation_file=s["gtf"],
-            pas_atlas_file=s["atlas"],
-            coverage_bw_pos=s["bw_pos"],
-            coverage_bw_neg=s["bw_neg"],
-            output_dir=str(out_dir),
-            downstream_exon_extension=200,
-            max_pas_count=10,
-            use_gzip=False,
-        )
-        if mode == "split":
-            paqr3.run_quant(paqr3.run_segment(), sample_name="s")
-        else:
-            paqr3.run_full(sample_name="s")
-        out[mode] = {
-            t: pd.read_csv(
-                out_dir / "s_results" / f"s_{t}_results.tsv", sep="\t"
-            )
-            for t in ("segment", "subsegment", "pas")
-        }
+def split_dir(tmp_path_factory, synthetic_data):
+    """Output directory of `segment` + `quant`."""
+    out = tmp_path_factory.mktemp("split")
+    paqr3 = _paqr3(synthetic_data, out)
+    paqr3.run_quant(paqr3.run_segment(), sample_name="s")
     return out
 
 
-class TestFullMatchesSegmentQuant:
-    @pytest.mark.parametrize("table", ["segment", "subsegment", "pas"])
-    def test_outputs_identical(self, results, table):
+@pytest.fixture(scope="module")
+def segments_tsv(split_dir) -> str:
+    return str(split_dir / "output_segments.tsv")
+
+
+@pytest.fixture(scope="module")
+def results(tmp_path_factory, synthetic_data, split_dir):
+    """Result tables of `segment` + `quant` ("split") and `full`."""
+    full_dir = tmp_path_factory.mktemp("full")
+    _paqr3(synthetic_data, full_dir).run_full(sample_name="s")
+    return {
+        mode: {t: _read(d / "s_results", "s", t) for t in TABLES}
+        for mode, d in (("split", split_dir), ("full", full_dir))
+    }
+
+
+# ---------------------------------------------------------------------------
+# Result tables
+# ---------------------------------------------------------------------------
+
+
+class TestResults:
+    @pytest.mark.parametrize("table", TABLES)
+    def test_full_matches_segment_plus_quant(self, results, table):
         pd.testing.assert_frame_equal(
             results["split"][table], results["full"][table]
         )
 
-    @pytest.mark.parametrize("mode", ["split", "full"])
-    def test_cluster_drop_split_by_atlas_rpm(self, results, mode):
-        # Each PAS pair is one cluster; its drop is split 90:10 by atlas RPM.
-        usage = results[mode]["pas"].set_index("pas_id")["observed_usage"]
-        for prefix in ("plus", "minus"):
-            a = usage[f"{prefix}_pair_a"]
-            b = usage[f"{prefix}_pair_b"]
-            assert a / (a + b) == pytest.approx(0.9)
+    def test_segment_status(self, results):
+        seg = results["split"]["segment"].set_index("segment_id")
+        assert seg["status"].to_dict() == EXPECTED_STATUS
+        # An F-statistic exists only for quantified multi-PAS segments.
+        has_f = seg.index[seg["f_stat"].notna()]
+        assert set(has_f) == {
+            "gene_plus:T001", "gene_minus:T001", "gene_multi:T001"
+        }
+        assert (seg.loc[has_f, "f_stat"] >= 100).all()
 
-    def test_pas_coordinates_are_integers(self, results):
+    def test_only_quantified_segments_report_pas(self, results):
+        # multi_edge sits on its segment's 5' edge; single_a was combined
+        # with the book-ended single_b.
+        assert set(results["split"]["pas"]["pas_id"]) == QUANTIFIED_PAS
+
+    def test_book_ended_atlas_sites_combined(self, results):
+        sub = results["split"]["subsegment"].set_index("pas_id")
+        assert sub.loc["single_b", "atlas_rpm"] == pytest.approx(60.0)
+        pas = results["split"]["pas"].set_index("pas_id")
+        assert tuple(pas.loc["single_b", ["start", "end"]]) == (21000, 21010)
+
+    @pytest.mark.parametrize("prefix", ["plus", "minus"])
+    def test_cluster_drop_split_by_atlas_rpm(self, results, prefix):
+        usage = results["split"]["pas"].set_index("pas_id")["observed_usage"]
+        a, b = usage[f"{prefix}_pair_a"], usage[f"{prefix}_pair_b"]
+        assert a / (a + b) == pytest.approx(0.9)
+
+    @pytest.mark.parametrize(
+        "column", ["observed_usage", "atlas_usage", "posterior_usage"]
+    )
+    def test_usages_sum_to_one_per_segment(self, results, column):
         pas = results["split"]["pas"]
+        segment = pas["subsegment_id"].str.rsplit(":", n=1).str[0]
+        sums = pas.groupby(segment)[column].sum().to_numpy()
+        assert sums == pytest.approx(1.0)
+
+    def test_posterior_is_equal_blend_of_observed_and_atlas(self, results):
+        sub = results["split"]["subsegment"].dropna(subset=["observed_rpm"])
+        assert sub["observed_rpm"].sum() == pytest.approx(1e6)
+        blend = 0.5 * sub["observed_rpm"] + 0.5 * sub["atlas_rpm"]
+        assert sub["posterior_rpm"].to_numpy() == pytest.approx(
+            blend.to_numpy()
+        )
+
+    def test_gene_level_usage_spans_segments(self, results):
+        pas = results["split"]["pas"]
+        gene = pas["subsegment_id"].str.split(":").str[0]
+        sums = pas.groupby(gene)["gene_level_usage"].sum().to_numpy()
+        assert sums == pytest.approx(1.0)
+        # Equal to posterior_usage for single-segment genes, smaller for
+        # gene_multi (its PAS are spread over two segments).
+        single = gene != "gene_multi"
+        assert pas.loc[single, "gene_level_usage"].to_numpy() == (
+            pytest.approx(pas.loc[single, "posterior_usage"].to_numpy())
+        )
+        multi = pas[~single]
+        assert (multi["gene_level_usage"] < multi["posterior_usage"]).all()
+
+    def test_coordinates(self, results):
+        pas = results["split"]["pas"].set_index("pas_id")
         assert pas["start"].dtype == "int64"
         assert pas["end"].dtype == "int64"
+        assert tuple(pas.loc["minus_pair_a", ["strand", "start"]]) == (
+            "-", 12500
+        )
+        seg = results["split"]["segment"].set_index("segment_id")
+        assert tuple(seg.loc["gene_plus:T001", ["start", "end"]]) == (
+            1000, 5200
+        )
+
+
+# ---------------------------------------------------------------------------
+# Output files and options
+# ---------------------------------------------------------------------------
+
+
+class TestOutputs:
+    @pytest.mark.parametrize("use_pigz", [True, False])
+    def test_gzip_output(
+        self, tmp_path, synthetic_data, segments_tsv, results, use_pigz
+    ):
+        assert shutil.which("pigz"), "pigz is part of the dev environment"
+        no_pigz = patch("paqr3.pipeline.shutil.which", return_value=None)
+        with contextlib.nullcontext() if use_pigz else no_pigz:
+            _paqr3(synthetic_data, tmp_path, use_gzip=True).run_quant(
+                segments_tsv, sample_name="s"
+            )
+        for table in TABLES:
+            df = _read(tmp_path / "s_results", "s", table, ext=".tsv.gz")
+            pd.testing.assert_frame_equal(df, results["split"][table])
+
+    def test_sample_name_from_bigwig_stem(
+        self, tmp_path, synthetic_data, segments_tsv
+    ):
+        _paqr3(synthetic_data, tmp_path).run_quant(segments_tsv)
+        assert (tmp_path / "synth_results" / "synth_pas_results.tsv").exists()
+
+    def test_mismatched_bigwig_stems_raise(self, tmp_path, synthetic_data):
+        paqr3 = _paqr3(synthetic_data, tmp_path)
+        paqr3.coverage_bw_neg = "other.minus.bw"
+        with pytest.raises(ValueError, match="same sample name"):
+            paqr3.run_full()
+
+    def test_old_segments_tsv_raises(
+        self, tmp_path, synthetic_data, segments_tsv
+    ):
+        old = tmp_path / "old.tsv"
+        read_segments_tsv(segments_tsv).drop(
+            columns=["pas_start", "pas_end"]
+        ).to_csv(old, sep="\t", index=False)
+        with pytest.raises(ValueError, match="pas_start, pas_end"):
+            _paqr3(synthetic_data, tmp_path).run_quant(
+                str(old), sample_name="s"
+            )
+
+    def test_emit_all_writes_strand_bigwigs(
+        self, tmp_path, synthetic_data, segments_tsv, results
+    ):
+        paqr3 = _paqr3(
+            synthetic_data, tmp_path, emit=["all"],
+            chr_sizes_file=synthetic_data["chrom_sizes"],
+        )
+        paqr3.run_quant(segments_tsv, sample_name="s")
+        out = tmp_path / "s_results"
+        for suffix in (
+            "mean_cov", "observed_usage", "observed_rpm", "posterior_usage",
+            "posterior_rpm", "atlas_usage", "atlas_rpm",
+        ):
+            for strand in ("pos", "neg"):
+                assert (out / f"s_{suffix}.{strand}.bw").exists()
+        # BigWig values match the PAS table at the PAS coordinates.
+        pas = results["split"]["pas"].set_index("pas_id")
+        bw = pyBigWig.open(str(out / "s_observed_usage.pos.bw"))
+        value = bw.values("chr1", 2000, 2001)[0]
+        bw.close()
+        assert value == pytest.approx(
+            pas.loc["plus_pair_a", "observed_usage"], rel=1e-6
+        )
+
+    def test_emit_debug(self, tmp_path, synthetic_data):
+        paqr3 = _paqr3(
+            synthetic_data, tmp_path, emit=["debug"],
+            chr_sizes_file=synthetic_data["chrom_sizes"],
+        )
+        paqr3.run_full(sample_name="s")
+        out = tmp_path / "s_results"
+        with open(out / "s_debug.json") as fh:
+            debug = {row["segment_id"]: row["status"] for row in json.load(fh)}
+        assert debug == EXPECTED_STATUS
+        for kind in ("genes", "segments", "subsegments", "pas"):
+            assert (out / f"s_debug_{kind}.bed").stat().st_size > 0
+        assert (out / "s_mean_cov.pos.bw").exists()
+
+    def test_segment_debug_beds(self, tmp_path, synthetic_data):
+        _paqr3(synthetic_data, tmp_path, emit=["debug"]).run_segment()
+        pas_bed = pd.read_csv(
+            tmp_path / "output_segments_debug_pas.bed", sep="\t", header=None
+        )
+        # 19 atlas entries -> 18 PAS (single_a combined with single_b);
+        # multi_edge has no upstream sub-segment -> 17 PAS in segments.
+        assert len(pas_bed) == 17
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "emit, expected",
+    [
+        (None, set()),
+        (["mean_cov"], {"mean_cov"}),
+        (["all"], {"mean_cov", "observed", "posterior", "atlas"}),
+        (
+            ["debug"],
+            {"mean_cov", "observed", "posterior", "atlas", "debug",
+             "debug_json"},
+        ),
+    ],
+)
+def test_resolve_emit(emit, expected):
+    assert _resolve_emit(emit) == expected
+
+
+def test_write_bigwig_skips_overlaps_and_out_of_bounds(tmp_path, caplog):
+    df = pd.DataFrame(
+        {
+            "chrom": ["chr1", "chr1", "chr1", "chr2"],
+            "start": [0, 5, 20, 0],
+            "end": [10, 15, 200, 10],
+            "v": [1.0, 2.0, 3.0, 4.0],
+        }
+    )
+    path = tmp_path / "x.bw"
+    with caplog.at_level("WARNING"):
+        _write_bigwig(df, "v", {"chr1": 100}, str(path))
+    # chr2 is not in the chrom sizes; [5, 15) overlaps; [20, 200) is
+    # past the chromosome end.
+    assert "2 overlapping or out-of-bounds intervals skipped" in caplog.text
+    bw = pyBigWig.open(str(path))
+    assert bw.intervals("chr1") == ((0, 10, 1.0),)
+    bw.close()
+
+
+def test_write_bigwig_without_data_writes_nothing(tmp_path):
+    df = pd.DataFrame(
+        {"chrom": ["chr1"], "start": [0], "end": [10], "v": [float("nan")]}
+    )
+    _write_bigwig(df, "v", {"chr1": 100}, str(tmp_path / "x.bw"))
+    assert not (tmp_path / "x.bw").exists()

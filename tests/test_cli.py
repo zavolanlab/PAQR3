@@ -1,339 +1,173 @@
-"""Unit tests for paqr3.cli."""
+"""Tests for the paqr3 command-line interface."""
 
-import runpy
+import logging
 import sys
-from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
 from paqr3.cli import main
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
+from paqr3.version import __version__
 
 
 def _run(args: list[str]) -> None:
-    """Run the CLI with the given argument list."""
-    with patch.object(sys, "argv", ["paqr3"] + args):
+    with patch.object(sys, "argv", ["paqr3", *args]):
         main()
 
 
-def _run_exits(args: list[str]) -> pytest.ExceptionInfo:
-    """Assert the CLI exits (SystemExit) and return the ExceptionInfo."""
-    with pytest.raises(SystemExit) as exc_info:
+@pytest.fixture
+def paths(tmp_path) -> dict[str, str]:
+    """Existing (empty) input files and an output directory."""
+    out = {}
+    for name in ("gtf", "atlas", "pos", "neg", "segs", "sizes"):
+        (tmp_path / name).write_text("")
+        out[name] = str(tmp_path / name)
+    out["out"] = str(tmp_path / "out")
+    return out
+
+
+def _args(command: str, p: dict[str, str]) -> list[str]:
+    segment = ["-a", p["gtf"], "-pa", p["atlas"]]
+    coverage = ["-c-pos", p["pos"], "-c-neg", p["neg"]]
+    inputs = {
+        "segment": segment,
+        "quant": ["-s", p["segs"], *coverage],
+        "full": [*segment, *coverage],
+    }[command]
+    return [command, *inputs, "-o", p["out"]]
+
+
+QUANT_DEFAULTS = {
+    "max_pas_count": 10,
+    "f_stat_threshold": 100.0,
+    "posterior_usage_weight": 0.5,
+    "pas_cluster_distance": 250,
+    "n_threads": 1,
+    "emit": None,
+    "chr_sizes_file": None,
+    "use_gzip": True,
+}
+
+
+@pytest.mark.parametrize("command", ["segment", "quant", "full"])
+def test_defaults_forwarded(paths, command):
+    with patch("paqr3.cli.PAQR3") as paqr3:
+        _run(_args(command, paths))
+    kwargs = paqr3.call_args.kwargs
+    assert kwargs["output_dir"] == paths["out"]
+    if command != "quant":
+        assert kwargs["annotation_file"] == paths["gtf"]
+        assert kwargs["pas_atlas_file"] == paths["atlas"]
+        assert kwargs["downstream_exon_extension"] == 200
+    if command != "segment":
+        assert kwargs["coverage_bw_pos"] == paths["pos"]
+        assert kwargs["coverage_bw_neg"] == paths["neg"]
+        assert {k: kwargs[k] for k in QUANT_DEFAULTS} == QUANT_DEFAULTS
+    run = {
+        "segment": paqr3.return_value.run_segment,
+        "quant": paqr3.return_value.run_quant,
+        "full": paqr3.return_value.run_full,
+    }[command]
+    run.assert_called_once()
+    if command == "quant":
+        assert run.call_args.args == (paths["segs"],)
+
+
+def test_options_forwarded(paths):
+    with patch("paqr3.cli.PAQR3") as paqr3:
+        _run(
+            _args("full", paths)
+            + [
+                "-de", "300", "-mpc", "5", "-fst", "1e3", "-puw", "0.3",
+                "-cd", "100", "-t", "4", "--no-gzip", "-sid", "S",
+                "-e", "observed", "atlas", "-cs", paths["sizes"],
+            ]
+        )
+    kwargs = paqr3.call_args.kwargs
+    assert kwargs["downstream_exon_extension"] == 300
+    assert {k: kwargs[k] for k in QUANT_DEFAULTS} == {
+        "max_pas_count": 5,
+        "f_stat_threshold": 1000.0,
+        "posterior_usage_weight": 0.3,
+        "pas_cluster_distance": 100,
+        "n_threads": 4,
+        "emit": ["observed", "atlas"],
+        "chr_sizes_file": paths["sizes"],
+        "use_gzip": False,
+    }
+    paqr3.return_value.run_full.assert_called_once_with(sample_name="S")
+
+
+@pytest.mark.parametrize(
+    "command, missing",
+    [
+        ("segment", "gtf"), ("segment", "atlas"), ("quant", "segs"),
+        ("quant", "pos"), ("quant", "neg"), ("full", "pos"),
+    ],
+)
+def test_missing_input_file_exits(paths, capsys, command, missing):
+    paths[missing] += ".missing"
+    with pytest.raises(SystemExit) as exc:
+        _run(_args(command, paths))
+    assert exc.value.code == 1
+    assert "file not found" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("sizes", [None, "missing"])
+def test_emit_requires_existing_chr_sizes(paths, capsys, sizes):
+    extra = ["-e", "mean_cov"]
+    if sizes:
+        extra += ["-cs", paths["sizes"] + ".missing"]
+    with pytest.raises(SystemExit) as exc:
+        _run(_args("quant", paths) + extra)
+    assert exc.value.code == 1
+    assert "--chr-sizes" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["-puw", "1.5"],  # weight outside [0, 1]
+        ["-puw", "-0.1"],
+        ["-fst", "high"],  # not a number
+        ["-e", "bogus"],  # unknown emit mode
+    ],
+)
+def test_invalid_option_values_exit(paths, extra):
+    with pytest.raises(SystemExit) as exc:
+        _run(_args("full", paths) + extra)
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        [],  # no sub-command
+        ["segment", "-o", "out"],  # required inputs missing
+        ["segment", "-a", "x", "-pa", "y", "-o", "z", "-e", "all"],
+        ["segment", "-a", "x", "-pa", "y", "-o", "z", "--no-gzip"],
+    ],
+)
+def test_invalid_command_lines_exit(args):
+    with pytest.raises(SystemExit) as exc:
         _run(args)
-    return exc_info
+    assert exc.value.code == 2
 
 
-# ---------------------------------------------------------------------------
-# Argument parsing — segment subcommand
-# ---------------------------------------------------------------------------
+def test_version(capsys):
+    with pytest.raises(SystemExit) as exc:
+        _run(["--version"])
+    assert exc.value.code == 0
+    assert f"PAQR3 v{__version__}" in capsys.readouterr().out
 
 
-class TestSegmentArgParsing:
-    def test_missing_annotation_exits(self, test_atlas, tmp_path):
-        exc = _run_exits([
-            "segment",
-            "--pas-atlas", test_atlas,
-            "--output-dir", str(tmp_path),
-        ])
-        assert exc.value.code != 0
-
-    def test_missing_atlas_exits(self, test_gtf, tmp_path):
-        exc = _run_exits([
-            "segment",
-            "--annotation", test_gtf,
-            "--output-dir", str(tmp_path),
-        ])
-        assert exc.value.code != 0
-
-    def test_missing_output_dir_exits(self, test_gtf, test_atlas):
-        exc = _run_exits([
-            "segment",
-            "--annotation", test_gtf,
-            "--pas-atlas", test_atlas,
-        ])
-        assert exc.value.code != 0
-
-    def test_nonexistent_annotation_exits(self, test_atlas, tmp_path):
-        exc = _run_exits([
-            "segment",
-            "--annotation", "/nonexistent/file.gtf",
-            "--pas-atlas", test_atlas,
-            "--output-dir", str(tmp_path),
-        ])
-        assert exc.value.code != 0
-
-    def test_nonexistent_atlas_exits(self, test_gtf, tmp_path):
-        exc = _run_exits([
-            "segment",
-            "--annotation", test_gtf,
-            "--pas-atlas", "/nonexistent/atlas.bed",
-            "--output-dir", str(tmp_path),
-        ])
-        assert exc.value.code != 0
-
-    def test_valid_args_calls_run_segment(self, test_gtf, test_atlas, tmp_path):
-        with patch("paqr3.cli.PAQR3") as mock_cls:
-            mock_instance = MagicMock()
-            mock_cls.return_value = mock_instance
-            _run([
-                "segment",
-                "--annotation", test_gtf,
-                "--pas-atlas", test_atlas,
-                "--output-dir", str(tmp_path),
-            ])
-            mock_instance.run_segment.assert_called_once()
-
-    def test_downstream_extension_passed(self, test_gtf, test_atlas, tmp_path):
-        with patch("paqr3.cli.PAQR3") as mock_cls:
-            mock_instance = MagicMock()
-            mock_cls.return_value = mock_instance
-            _run([
-                "segment",
-                "--annotation", test_gtf,
-                "--pas-atlas", test_atlas,
-                "--output-dir", str(tmp_path),
-                "--downstream-exon-extension", "500",
-            ])
-            _, kwargs = mock_cls.call_args
-            assert kwargs["downstream_exon_extension"] == 500
-
-
-# ---------------------------------------------------------------------------
-# Argument parsing — quant subcommand
-# ---------------------------------------------------------------------------
-
-
-class TestQuantArgParsing:
-    def _seg_tsv(self, tmp_path: Path) -> str:
-        path = tmp_path / "output_segments.tsv"
-        path.write_text("chrom\tstart\tend\n")
-        return str(path)
-
-    def test_missing_segments_tsv_exits(
-        self, test_bw_pos, test_bw_neg, tmp_path
-    ):
-        exc = _run_exits([
-            "quant",
-            "--coverage-pos", test_bw_pos,
-            "--coverage-neg", test_bw_neg,
-            "--output-dir", str(tmp_path),
-        ])
-        assert exc.value.code != 0
-
-    def test_missing_coverage_pos_exits(
-        self, test_bw_neg, tmp_path
-    ):
-        seg = self._seg_tsv(tmp_path)
-        exc = _run_exits([
-            "quant",
-            "--segments-tsv", seg,
-            "--coverage-neg", test_bw_neg,
-            "--output-dir", str(tmp_path),
-        ])
-        assert exc.value.code != 0
-
-    def test_bw_emit_without_chr_sizes_exits(
-        self, test_bw_pos, test_bw_neg, tmp_path
-    ):
-        seg = self._seg_tsv(tmp_path)
-        exc = _run_exits([
-            "quant",
-            "--segments-tsv", seg,
-            "--coverage-pos", test_bw_pos,
-            "--coverage-neg", test_bw_neg,
-            "--output-dir", str(tmp_path),
-            "--emit", "mean_cov",
-        ])
-        assert exc.value.code != 0
-
-    def test_valid_args_calls_run_quant(
-        self, test_bw_pos, test_bw_neg, tmp_path
-    ):
-        seg = self._seg_tsv(tmp_path)
-        with patch("paqr3.cli.PAQR3") as mock_cls:
-            mock_instance = MagicMock()
-            mock_cls.return_value = mock_instance
-            _run([
-                "quant",
-                "--segments-tsv", seg,
-                "--coverage-pos", test_bw_pos,
-                "--coverage-neg", test_bw_neg,
-                "--output-dir", str(tmp_path),
-            ])
-            mock_instance.run_quant.assert_called_once()
-
-    def test_sample_id_forwarded(self, test_bw_pos, test_bw_neg, tmp_path):
-        seg = self._seg_tsv(tmp_path)
-        with patch("paqr3.cli.PAQR3") as mock_cls:
-            mock_instance = MagicMock()
-            mock_cls.return_value = mock_instance
-            _run([
-                "quant",
-                "--segments-tsv", seg,
-                "--coverage-pos", test_bw_pos,
-                "--coverage-neg", test_bw_neg,
-                "--output-dir", str(tmp_path),
-                "--sample-id", "my_run",
-            ])
-            args, _ = mock_instance.run_quant.call_args
-            assert "my_run" in args or any("my_run" == v for v in _.values())
-
-    def test_f_stat_threshold_forwarded(
-        self, test_bw_pos, test_bw_neg, tmp_path
-    ):
-        seg = self._seg_tsv(tmp_path)
-        with patch("paqr3.cli.PAQR3") as mock_cls:
-            mock_instance = MagicMock()
-            mock_cls.return_value = mock_instance
-            _run([
-                "quant",
-                "--segments-tsv", seg,
-                "--coverage-pos", test_bw_pos,
-                "--coverage-neg", test_bw_neg,
-                "--output-dir", str(tmp_path),
-                "--f-stat-threshold", "50",
-            ])
-            _, kwargs = mock_cls.call_args
-            assert kwargs["f_stat_threshold"] == 50
-
-    def test_no_gzip_flag(self, test_bw_pos, test_bw_neg, tmp_path):
-        seg = self._seg_tsv(tmp_path)
-        with patch("paqr3.cli.PAQR3") as mock_cls:
-            mock_instance = MagicMock()
-            mock_cls.return_value = mock_instance
-            _run([
-                "quant",
-                "--segments-tsv", seg,
-                "--coverage-pos", test_bw_pos,
-                "--coverage-neg", test_bw_neg,
-                "--output-dir", str(tmp_path),
-                "--no-gzip",
-            ])
-            _, kwargs = mock_cls.call_args
-            assert kwargs["use_gzip"] is False
-
-
-# ---------------------------------------------------------------------------
-# Argument parsing — full subcommand
-# ---------------------------------------------------------------------------
-
-
-class TestFullArgParsing:
-    def test_valid_args_calls_run_full(
-        self, test_gtf, test_atlas, test_bw_pos, test_bw_neg, tmp_path
-    ):
-        with patch("paqr3.cli.PAQR3") as mock_cls:
-            mock_instance = MagicMock()
-            mock_cls.return_value = mock_instance
-            _run([
-                "full",
-                "--annotation", test_gtf,
-                "--pas-atlas", test_atlas,
-                "--coverage-pos", test_bw_pos,
-                "--coverage-neg", test_bw_neg,
-                "--output-dir", str(tmp_path),
-            ])
-            mock_instance.run_full.assert_called_once()
-
-    def test_posterior_weight_forwarded(
-        self, test_gtf, test_atlas, test_bw_pos, test_bw_neg, tmp_path
-    ):
-        with patch("paqr3.cli.PAQR3") as mock_cls:
-            mock_instance = MagicMock()
-            mock_cls.return_value = mock_instance
-            _run([
-                "full",
-                "--annotation", test_gtf,
-                "--pas-atlas", test_atlas,
-                "--coverage-pos", test_bw_pos,
-                "--coverage-neg", test_bw_neg,
-                "--output-dir", str(tmp_path),
-                "--posterior-usage-weight", "0.3",
-            ])
-            _, kwargs = mock_cls.call_args
-            assert kwargs["posterior_usage_weight"] == pytest.approx(0.3)
-
-    @pytest.mark.parametrize("weight", ["-0.1", "1.5"])
-    def test_posterior_weight_out_of_range_exits(
-        self, test_gtf, test_atlas, tmp_path, weight
-    ):
-        with pytest.raises(SystemExit) as exc:
-            _run([
-                "full",
-                "--annotation", test_gtf,
-                "--pas-atlas", test_atlas,
-                "--coverage-pos", test_gtf,
-                "--coverage-neg", test_gtf,
-                "--output-dir", str(tmp_path),
-                "--posterior-usage-weight", weight,
-            ])
-        assert exc.value.code == 2
-
-    def test_threads_forwarded(
-        self, test_gtf, test_atlas, test_bw_pos, test_bw_neg, tmp_path
-    ):
-        with patch("paqr3.cli.PAQR3") as mock_cls:
-            mock_instance = MagicMock()
-            mock_cls.return_value = mock_instance
-            _run([
-                "full",
-                "--annotation", test_gtf,
-                "--pas-atlas", test_atlas,
-                "--coverage-pos", test_bw_pos,
-                "--coverage-neg", test_bw_neg,
-                "--output-dir", str(tmp_path),
-                "--threads", "4",
-            ])
-            _, kwargs = mock_cls.call_args
-            assert kwargs["n_threads"] == 4
-
-    def test_no_subcommand_exits(self):
-        exc = _run_exits([])
-        assert exc.value.code != 0
-
-    def test_version_flag_exits_zero(self):
-        exc = _run_exits(["--version"])
-        assert exc.value.code == 0
-
-
-# ---------------------------------------------------------------------------
-# _require_chr_sizes: nonexistent chr-sizes file (line 217)
-# ---------------------------------------------------------------------------
-
-
-class TestRequireChrSizes:
-    def _seg_tsv(self, tmp_path: Path) -> str:
-        path = tmp_path / "output_segments.tsv"
-        path.write_text("chrom\tstart\tend\n")
-        return str(path)
-
-    def test_chr_sizes_file_not_found_exits(
-        self, test_bw_pos, test_bw_neg, tmp_path
-    ):
-        seg = self._seg_tsv(tmp_path)
-        exc = _run_exits([
-            "quant",
-            "--segments-tsv", seg,
-            "--coverage-pos", test_bw_pos,
-            "--coverage-neg", test_bw_neg,
-            "--output-dir", str(tmp_path),
-            "--emit", "mean_cov",
-            "--chr-sizes", "/nonexistent/chrom.sizes",
-        ])
-        assert exc.value.code != 0
-
-
-# ---------------------------------------------------------------------------
-# __main__ block (line 376)
-# ---------------------------------------------------------------------------
-
-
-class TestMainBlock:
-    def test_main_block_executes(self):
-        with patch.object(sys, "argv", ["paqr3", "--version"]):
-            with pytest.raises(SystemExit):
-                runpy.run_module("paqr3.cli", run_name="__main__")
+@pytest.mark.parametrize("level", ["INFO", "DEBUG"])
+def test_verbosity_sets_log_level(paths, level):
+    root = logging.getLogger()
+    old = root.level
+    try:
+        with patch("paqr3.cli.PAQR3"):
+            _run(_args("segment", paths) + ["-v", level])
+        assert root.level == getattr(logging, level)
+    finally:
+        root.setLevel(old)

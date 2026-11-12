@@ -69,16 +69,11 @@ def _resolve_emit(emit: list[str] | None) -> set[str]:
 
 
 def _load_chrom_sizes(path: str) -> dict[str, int]:
-    """Parse a two-column chrom-sizes file into a {chrom: size} dict."""
-    sizes: dict[str, int] = {}
-    with open(path) as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            chrom, size = line.split("\t")[:2]
-            sizes[chrom] = int(size)
-    return sizes
+    """Parse a chrom-sizes file (chrom TAB size) into a {chrom: size} dict."""
+    df = pd.read_csv(
+        path, sep="\t", header=None, usecols=[0, 1], dtype={0: str}
+    )
+    return dict(zip(df[0], df[1].astype(int), strict=True))
 
 
 def _write_tsv(
@@ -114,14 +109,31 @@ def _write_bigwig(
 ) -> None:
     """Write a BigWig with one constant-value entry per interval.
 
+    BigWig entries must not overlap and must lie within the chromosome.
+    Intervals that overlap an earlier one (e.g. sub-segments of two
+    overlapping genes on the same strand) or extend past the chromosome
+    end are skipped, with one warning per file.
+
     Args:
         df: DataFrame with columns chrom, start, end, and value_col.
         value_col: Column to use as the signal value.
         chrom_sizes: {chrom: size} dict for the BigWig header.
         path: Output file path.
     """
-    mask = df[value_col].notna() & df["chrom"].isin(chrom_sizes)
-    df = df[mask].sort_values(["chrom", "start"]).reset_index(drop=True)
+    df = df[df[value_col].notna() & df["chrom"].isin(chrom_sizes)]
+    df = df.sort_values(["chrom", "start", "end"]).reset_index(drop=True)
+    prev_max_end = df.groupby("chrom")["end"].cummax().groupby(
+        df["chrom"]
+    ).shift()
+    keep = (prev_max_end.isna() | (df["start"] >= prev_max_end)) & (
+        df["end"] <= df["chrom"].map(chrom_sizes)
+    )
+    if not keep.all():
+        logger.warning(
+            "%d overlapping or out-of-bounds intervals skipped in '%s'.",
+            int((~keep).sum()), path,
+        )
+    df = df[keep]
 
     if df.empty:
         logger.warning("No data for BigWig '%s' — file not written.", path)
@@ -129,85 +141,15 @@ def _write_bigwig(
 
     bw = pyBigWig.open(path, "w")
     bw.addHeader(sorted(chrom_sizes.items()))
-
     for chrom, grp in df.groupby("chrom", sort=True):
-        grp = grp.sort_values("start").reset_index(drop=True)
-        starts = grp["start"].astype(int).tolist()
-        ends = grp["end"].astype(int).tolist()
-        values = grp[value_col].astype(float).tolist()
-        try:
-            bw.addEntries(
-                chroms=[str(chrom)] * len(grp),
-                starts=starts,
-                ends=ends,
-                values=values,
-            )
-        except RuntimeError:
-            _diagnose_bigwig_overlap(
-                chrom, starts, ends, values, chrom_sizes, path
-            )
-            bw.close()
-            raise
-
+        bw.addEntries(
+            chroms=[str(chrom)] * len(grp),
+            starts=grp["start"].astype(int).tolist(),
+            ends=grp["end"].astype(int).tolist(),
+            values=grp[value_col].astype(float).tolist(),
+        )
     bw.close()
     logger.info("Written: %s", path)
-
-
-def _diagnose_bigwig_overlap(
-    chrom: str,
-    starts: list[int],
-    ends: list[int],
-    values: list[float],
-    chrom_sizes: dict[str, int],
-    path: str,
-) -> None:
-    """Log the first violations found in a BigWig interval list.
-
-    Args:
-        chrom: Chromosome name being written.
-        starts: Sorted start positions.
-        ends: Corresponding end positions.
-        values: Corresponding values.
-        chrom_sizes: {chrom: size} for boundary checking.
-        path: Output path (for log context).
-    """
-    chrom_size = chrom_sizes.get(chrom, 0)
-    MAX_REPORT = 5
-    reported = 0
-    logger.error(
-        "BigWig write failed on chrom %s (%d entries) for '%s'",
-        chrom, len(starts), path,
-    )
-    prev_end = 0
-    for i, (s, e, v) in enumerate(zip(starts, ends, values, strict=True)):
-        problems = []
-        if e <= s:
-            problems.append(f"zero/negative length (start={s}, end={e})")
-        if s < prev_end:
-            problems.append(
-                f"overlaps previous entry (prev_end={prev_end}, start={s})"
-            )
-        if chrom_size and e > chrom_size:
-            problems.append(
-                f"end {e} exceeds chrom size {chrom_size}"
-            )
-        if problems:
-            logger.error(
-                "  Entry %d: chrom=%s start=%d end=%d value=%g — %s",
-                i, chrom, s, e, v, "; ".join(problems),
-            )
-            reported += 1
-            if reported >= MAX_REPORT:
-                remaining = sum(
-                    1 for j in range(i + 1, len(starts))
-                    if starts[j] < ends[j - 1] or ends[j] <= starts[j]
-                )
-                if remaining:
-                    logger.error(
-                        "  ... and %d more violation(s) not shown", remaining
-                    )
-                break
-        prev_end = e
 
 
 def read_segments_tsv(path: str) -> pd.DataFrame:
@@ -485,7 +427,6 @@ class PAQR3:
             n_threads=self.n_threads,
             max_pas_count=self.max_pas_count,
             f_stat_threshold=self.f_stat_threshold,
-            debug=logger.isEnabledFor(logging.DEBUG),
             cluster_distance=self.pas_cluster_distance,
         )
 

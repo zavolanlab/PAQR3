@@ -1,4 +1,4 @@
-"""Unit tests for paqr3.calculate_posterior_usage."""
+"""Tests for paqr3.calculate_posterior_usage."""
 
 import pandas as pd
 import pytest
@@ -6,142 +6,43 @@ import pytest
 from paqr3.calculate_posterior_usage import CalculatePosteriorUsage
 
 
-def _df(**kwargs) -> pd.DataFrame:
-    """Build a minimal usage DataFrame from keyword columns."""
-    return pd.DataFrame(kwargs)
+def _usage_df() -> pd.DataFrame:
+    # Two segments; drops sum to 100, so observed_rpm = drop * 1e4.
+    return pd.DataFrame(
+        {
+            "segment_id": ["s1", "s1", "s2"],
+            "drop_cov": [30.0, 10.0, 60.0],
+            "atlas_rpm": [20.0, 60.0, float("nan")],
+        }
+    )
 
 
-class TestCalculatePosteriorUsage:
-    def test_observed_rpm_normalised_to_1e6(self):
-        df = _df(
-            segment_id=["s1"],
-            drop_cov=[500.0],
-            atlas_rpm=[0.0],
-        )
-        result = CalculatePosteriorUsage(weight=1.0).compute(df)
-        # Single row: observed_rpm must equal 1e6
-        assert result["observed_rpm"].iloc[0] == pytest.approx(1e6)
+@pytest.mark.parametrize("weight", [0.0, 0.5, 1.0])
+def test_posterior_rpm_blends_observed_and_atlas(weight):
+    usage_df = _usage_df()
+    out = CalculatePosteriorUsage(weight).compute(usage_df)
+    observed = [3e5, 1e5, 6e5]
+    atlas = [20.0, 60.0, 0.0]  # missing atlas RPM counts as 0
+    assert out["observed_rpm"].tolist() == pytest.approx(observed)
+    assert out["posterior_rpm"].tolist() == pytest.approx(
+        [weight * o + (1 - weight) * a for o, a in zip(observed, atlas, strict=True)]
+    )
+    assert "observed_rpm" not in usage_df  # input left unchanged
 
-    def test_observed_rpm_proportional(self):
-        df = _df(
-            segment_id=["s1", "s1"],
-            drop_cov=[100.0, 300.0],
-            atlas_rpm=[0.0, 0.0],
-        )
-        result = CalculatePosteriorUsage(weight=1.0).compute(df)
-        rpm = result["observed_rpm"].tolist()
-        assert rpm[1] == pytest.approx(3 * rpm[0])
 
-    def test_zero_total_drop_gives_zero_observed_rpm(self):
-        df = _df(
-            segment_id=["s1", "s1"],
-            drop_cov=[0.0, 0.0],
-            atlas_rpm=[50.0, 50.0],
-        )
-        result = CalculatePosteriorUsage(weight=0.5).compute(df)
-        assert (result["observed_rpm"] == 0.0).all()
+def test_relative_usages_normalised_within_segment():
+    out = CalculatePosteriorUsage(0.5).compute(_usage_df())
+    assert out["atlas_rel_usage"].tolist() == pytest.approx([0.25, 0.75, 0.0])
+    assert out.groupby("segment_id")["posterior_rel_usage"].sum().tolist() == (
+        pytest.approx([1.0, 1.0])
+    )
 
-    def test_weight_zero_is_pure_atlas(self):
-        df = _df(
-            segment_id=["s1", "s1"],
-            drop_cov=[200.0, 100.0],
-            atlas_rpm=[300.0, 100.0],
-        )
-        result = CalculatePosteriorUsage(weight=0.0).compute(df)
-        pd.testing.assert_series_equal(
-            result["posterior_rpm"].reset_index(drop=True),
-            result["atlas_rpm"].reset_index(drop=True),
-            check_names=False,
-        )
 
-    def test_weight_one_is_pure_observed(self):
-        df = _df(
-            segment_id=["s1", "s1"],
-            drop_cov=[200.0, 100.0],
-            atlas_rpm=[0.0, 0.0],
-        )
-        result = CalculatePosteriorUsage(weight=1.0).compute(df)
-        pd.testing.assert_series_equal(
-            result["posterior_rpm"].reset_index(drop=True),
-            result["observed_rpm"].reset_index(drop=True),
-            check_names=False,
-        )
-
-    def test_posterior_rpm_blends_correctly(self):
-        df = _df(
-            segment_id=["s1"],
-            drop_cov=[1000.0],
-            atlas_rpm=[200.0],
-        )
-        w = 0.4
-        result = CalculatePosteriorUsage(weight=w).compute(df)
-        expected = w * 1e6 + (1 - w) * 200.0
-        assert result["posterior_rpm"].iloc[0] == pytest.approx(expected)
-
-    def test_posterior_rel_usage_sums_to_one_per_segment(self):
-        df = _df(
-            segment_id=["s1", "s1", "s1"],
-            drop_cov=[100.0, 200.0, 300.0],
-            atlas_rpm=[10.0, 20.0, 30.0],
-        )
-        result = CalculatePosteriorUsage(weight=0.1).compute(df)
-        for _, grp in result.groupby("segment_id"):
-            assert grp["posterior_rel_usage"].sum() == pytest.approx(1.0)
-
-    def test_atlas_rel_usage_sums_to_one_per_segment(self):
-        df = _df(
-            segment_id=["s1", "s1"],
-            drop_cov=[100.0, 100.0],
-            atlas_rpm=[200.0, 400.0],
-        )
-        result = CalculatePosteriorUsage(weight=0.1).compute(df)
-        assert result["atlas_rel_usage"].sum() == pytest.approx(1.0)
-        assert result["atlas_rel_usage"].iloc[1] == pytest.approx(
-            result["atlas_rel_usage"].iloc[0] * 2
-        )
-
-    def test_multi_segment_normalisation_is_independent(self):
-        df = _df(
-            segment_id=["s1", "s1", "s2", "s2"],
-            drop_cov=[100.0, 300.0, 50.0, 50.0],
-            atlas_rpm=[10.0, 30.0, 5.0, 5.0],
-        )
-        result = CalculatePosteriorUsage(weight=0.1).compute(df)
-        for seg, grp in result.groupby("segment_id"):
-            assert grp["posterior_rel_usage"].sum() == pytest.approx(
-                1.0
-            ), f"segment {seg} doesn't sum to 1"
-
-    def test_output_has_required_columns(self):
-        df = _df(
-            segment_id=["s1"],
-            drop_cov=[100.0],
-            atlas_rpm=[50.0],
-        )
-        result = CalculatePosteriorUsage().compute(df)
-        for col in (
-            "observed_rpm",
-            "posterior_rpm",
-            "posterior_rel_usage",
-            "atlas_rel_usage",
-        ):
-            assert col in result.columns
-
-    def test_atlas_nan_treated_as_zero(self):
-        df = _df(
-            segment_id=["s1"],
-            drop_cov=[100.0],
-            atlas_rpm=[float("nan")],
-        )
-        result = CalculatePosteriorUsage(weight=0.5).compute(df)
-        assert not result["posterior_rpm"].isna().any()
-
-    def test_input_dataframe_not_mutated(self):
-        df = _df(
-            segment_id=["s1"],
-            drop_cov=[100.0],
-            atlas_rpm=[50.0],
-        )
-        original_cols = set(df.columns)
-        CalculatePosteriorUsage().compute(df)
-        assert set(df.columns) == original_cols
+def test_no_drop_and_no_atlas_gives_zero_usage():
+    df = pd.DataFrame(
+        {"segment_id": ["s1"], "drop_cov": [0.0], "atlas_rpm": [0.0]}
+    )
+    out = CalculatePosteriorUsage(0.5).compute(df)
+    assert out.loc[0, ["observed_rpm", "posterior_rel_usage"]].tolist() == [
+        0.0, 0.0
+    ]

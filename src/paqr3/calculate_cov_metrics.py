@@ -14,27 +14,6 @@ import pyBigWig  # type: ignore
 logger = logging.getLogger(__name__)
 
 
-def json_serial(obj):
-    """JSON serialiser for NumPy types; pass as json.dump default.
-
-    Args:
-        obj: Object to serialise.
-
-    Returns:
-        float, int, or list.
-
-    Raises:
-        TypeError: If obj is not a recognised NumPy type.
-    """
-    if isinstance(obj, (np.float32, np.float64)):
-        return float(obj)
-    if isinstance(obj, (np.int32, np.int64)):
-        return int(obj)
-    if isinstance(obj, np.ndarray):
-        return obj.tolist()
-    raise TypeError(f"Type {type(obj)} not serializable")
-
-
 # Per-segment outcome of the PAS usage evaluation (`status` column of the
 # segment results).  Only "quantified" segments contribute PAS usages.
 STATUS_QUANTIFIED = "quantified"  # usage pattern found; PAS usages reported
@@ -101,10 +80,9 @@ def _assign_cluster_ids(
 def evaluate_all_pas_usage_patterns(
     subsegments,
     segment_id,
-    debug=False,
     max_pas_count=10,
     f_stat_threshold=100,
-    cluster_distance=0,
+    cluster_distance=250,
 ):
     """Find PAS usage patterns satisfying monotonicity and F-stat criteria.
 
@@ -119,7 +97,6 @@ def evaluate_all_pas_usage_patterns(
             array), pas_id ("." for non-PAS), and optionally
             pas_start, pas_end, atlas_rpm keys.
         segment_id: Used in debug log messages.
-        debug: Emit verbose per-pattern log messages.
         max_pas_count: Skip segments with more clusters than this.
         f_stat_threshold: Minimum F-statistic to retain a pattern.
         cluster_distance: Maximum centre-to-centre distance (bp) to
@@ -141,12 +118,7 @@ def evaluate_all_pas_usage_patterns(
 
     # 1) Early exit if all coverage zero
     if all(mu == 0 for mu in computed_means):
-        if debug:
-            logger.debug(
-                "DEBUG: [%s] All subsegment coverages are 0 "
-                "→ Assign usage = 0 to all PAS",
-                segment_id,
-            )
+        logger.debug("DEBUG: [%s] All coverages are 0.", segment_id)
         return _skipped_result(
             STATUS_ZERO_COVERAGE, unique_pas_ids, "All coverages zero."
         )
@@ -161,12 +133,11 @@ def evaluate_all_pas_usage_patterns(
         mu = computed_means[idx]
         trailing_covs = [computed_means[j] for j in range(idx + 1, len(pas_ids))]
         trailing_mean = float(np.mean(trailing_covs)) if trailing_covs else 0.0
-        if debug:
-            logger.debug(
-                "DEBUG: [%s] Single PAS '%s', mean_cov=%.3f, "
-                "trailing_mean=%.3f",
-                segment_id, pid, mu, trailing_mean,
-            )
+        logger.debug(
+            "DEBUG: [%s] Single PAS '%s', mean_cov=%.3f, "
+            "trailing_mean=%.3f",
+            segment_id, pid, mu, trailing_mean,
+        )
         if mu <= trailing_mean:
             return _skipped_result(
                 STATUS_NO_DROP, unique_pas_ids, "Single-PAS segment; no drop."
@@ -185,37 +156,26 @@ def evaluate_all_pas_usage_patterns(
 
     # 3) No PAS at all? skip
     if not unique_pas_ids:
-        if debug:
-            logger.debug(
-                "DEBUG: [%s] No PAS found in this segment, skipping.",
-                segment_id,
-            )
+        logger.debug(
+            "DEBUG: [%s] No PAS found in this segment, skipping.",
+            segment_id,
+        )
         return _skipped_result(STATUS_NO_PAS, unique_pas_ids)
 
     # Extract atlas_rpm and centre positions for each PAS (in PAS order).
     atlas_rpms: list[float] = []
     pas_centers: list = []
+    # Both are present when called from CalculateCoverages.run (segments
+    # table); without coordinates no PAS are clustered, without atlas_rpm
+    # clustered drops are split equally.
     for s in subsegments:
         if str(s["pas_id"]) == ".":
             continue
-        ar = s.get("atlas_rpm", 0.0)
-        try:
-            ar = float(ar)
-            if np.isnan(ar):
-                ar = 0.0
-        except (TypeError, ValueError):
-            ar = 0.0
-        atlas_rpms.append(ar)
-
-        ps = s.get("pas_start")
-        pe = s.get("pas_end")
-        try:
-            center = (float(ps) + float(pe)) / 2.0
-            if np.isnan(center):
-                center = None
-        except (TypeError, ValueError):
-            center = None
-        pas_centers.append(center)
+        atlas_rpms.append(float(s.get("atlas_rpm", 0.0)))
+        ps, pe = s.get("pas_start"), s.get("pas_end")
+        pas_centers.append(
+            None if ps is None or pe is None else (ps + pe) / 2.0
+        )
 
     # Build per-PAS slices: slices[k] = coverage indices from after
     # PAS k-1 up to and including PAS k.  tail = indices after last PAS.
@@ -238,7 +198,7 @@ def evaluate_all_pas_usage_patterns(
         for i, cid in enumerate(cluster_id_per_pas):
             virtual_slices[cid].extend(slices[i])
         slices = virtual_slices
-        if debug and n_clusters < m_orig:
+        if n_clusters < m_orig:
             logger.debug(
                 "DEBUG: [%s] Clustered %d PAS → %d clusters "
                 "(cluster_distance=%d bp)",
@@ -252,12 +212,11 @@ def evaluate_all_pas_usage_patterns(
 
     # 4) Too many clusters? skip
     if m > max_pas_count:
-        if debug:
-            logger.debug(
-                "DEBUG: [%s] Too many clusters (%d); "
-                "only segments with %d or fewer are evaluated. Skipping.",
-                segment_id, m, max_pas_count,
-            )
+        logger.debug(
+            "DEBUG: [%s] Too many clusters (%d); "
+            "only segments with %d or fewer are evaluated. Skipping.",
+            segment_id, m, max_pas_count,
+        )
         return _skipped_result(
             STATUS_TOO_MANY_PAS, unique_pas_ids, {"n_clusters": m}
         )
@@ -335,11 +294,10 @@ def evaluate_all_pas_usage_patterns(
                 f_stat_val = 0.0
             else:
                 f_stat_val = (ss_between / df_b) / (ss_within / df_w)
-            if debug:
-                logger.debug(
-                    "DEBUG: Segment %s pattern %s: f_stat=%.3f",
-                    segment_id, tuple(bits), f_stat_val,
-                )
+            logger.debug(
+                "DEBUG: Segment %s pattern %s: f_stat=%.3f",
+                segment_id, tuple(bits), f_stat_val,
+            )
             if f_stat_val >= f_stat_threshold:
                 combos_info.append((tuple(bits), f_stat_val))
             return
@@ -363,12 +321,11 @@ def evaluate_all_pas_usage_patterns(
 
     # 6) If none passed, skip
     if not combos_info:
-        if debug:
-            logger.debug(
-                "DEBUG: [%s] No PAS combinations met the F-stat "
-                "threshold; skipping segment.",
-                segment_id,
-            )
+        logger.debug(
+            "DEBUG: [%s] No PAS combinations met the F-stat "
+            "threshold; skipping segment.",
+            segment_id,
+        )
         return _skipped_result(STATUS_BELOW_F_THRESHOLD, unique_pas_ids)
 
     # 7) Compute the mathematical union (OR of all passing patterns) for
@@ -443,19 +400,18 @@ def evaluate_all_pas_usage_patterns(
     )
     _, _, _, orig_union_mono = _reconstruct(union_pattern)
 
-    if debug:
-        logger.debug(
-            "DEBUG: Segment %s math_union_pattern: %s "
-            "(union_monotone=%d)",
-            segment_id, union_pattern, orig_union_mono,
-        )
-        logger.debug(
-            "DEBUG: Segment %s selected_pattern (greedy): %s",
-            segment_id, active_pattern,
-        )
-        logger.debug(
-            "DEBUG: Segment %s group_means: %s", segment_id, group_means,
-        )
+    logger.debug(
+        "DEBUG: Segment %s math_union_pattern: %s "
+        "(union_monotone=%d)",
+        segment_id, union_pattern, orig_union_mono,
+    )
+    logger.debug(
+        "DEBUG: Segment %s selected_pattern (greedy): %s",
+        segment_id, active_pattern,
+    )
+    logger.debug(
+        "DEBUG: Segment %s group_means: %s", segment_id, group_means,
+    )
 
     # Map each cut-point cluster to its drop value.
     drop_per_cluster: dict[int, float] = {}
@@ -533,10 +489,9 @@ def evaluate_all_pas_usage_patterns(
 
 def process_segment(
     segment_tuple,
-    debug=False,
     max_pas_count=10,
     f_stat_threshold=100,
-    cluster_distance=0,
+    cluster_distance=250,
 ):
     """Evaluate PAS usage patterns for one segment.
 
@@ -545,7 +500,6 @@ def process_segment(
 
     Args:
         segment_tuple: (segment_id, subsegments) pair.
-        debug: Forwarded to evaluate_all_pas_usage_patterns.
         max_pas_count: Forwarded to evaluate_all_pas_usage_patterns.
         f_stat_threshold: Forwarded to evaluate_all_pas_usage_patterns.
         cluster_distance: Forwarded to evaluate_all_pas_usage_patterns.
@@ -557,7 +511,6 @@ def process_segment(
     result = evaluate_all_pas_usage_patterns(
         subsegments,
         segment_id,
-        debug=debug,
         max_pas_count=max_pas_count,
         f_stat_threshold=f_stat_threshold,
         cluster_distance=cluster_distance,
@@ -769,8 +722,7 @@ class CalculateCoverages:
         n_procs=16,
         max_pas_count=10,
         f_stat_threshold=100,
-        debug=False,
-        cluster_distance=0,
+        cluster_distance=250,
     ):
         """Evaluate PAS usage patterns across all segments.
 
@@ -785,7 +737,6 @@ class CalculateCoverages:
             n_procs: Number of worker processes.
             max_pas_count: Skip segments with more clusters than this.
             f_stat_threshold: Minimum F-statistic to retain a pattern.
-            debug: Emit verbose per-pattern debug log messages.
             cluster_distance: Forwarded to evaluate_all_pas_usage_patterns.
 
         Returns:
@@ -800,7 +751,6 @@ class CalculateCoverages:
         ]
         func = partial(
             process_segment,
-            debug=debug,
             max_pas_count=max_pas_count,
             f_stat_threshold=f_stat_threshold,
             cluster_distance=cluster_distance,
@@ -855,7 +805,13 @@ class CalculateCoverages:
 
         if output_tsv_debug:
             with open(output_tsv_debug, "w") as fh:
-                json.dump(debug_rows, fh, indent=4, default=json_serial)
+                json.dump(
+                    debug_rows,
+                    fh,
+                    indent=4,
+                    # NumPy scalars/arrays → Python numbers/lists.
+                    default=lambda o: o.tolist(),
+                )
 
         usage_df = pd.DataFrame(usage_rows).reindex(columns=USAGE_COLUMNS)
         segment_df = pd.DataFrame(segment_rows).reindex(
@@ -870,8 +826,7 @@ class CalculateCoverages:
         n_threads=1,
         max_pas_count=10,
         f_stat_threshold=None,
-        debug=False,
-        cluster_distance=0,
+        cluster_distance=250,
     ):
         """Run the full coverage and PAS usage pipeline.
 
@@ -886,7 +841,6 @@ class CalculateCoverages:
             max_pas_count: Skip segments with more clusters than this.
             f_stat_threshold: F-statistic threshold; falls back to
                 self.f_stat_threshold when None.
-            debug: Emit verbose per-pattern debug log messages.
             cluster_distance: Maximum centre-to-centre distance (bp) to
                 merge consecutive PAS into one cluster for ANOVA.
                 0 = no clustering.
@@ -918,16 +872,11 @@ class CalculateCoverages:
             )
 
         # Step 2: PAS usage via F-statistics
-        if cluster_distance > 0:
-            logger.info(
-                "Step 2: Evaluating PAS usage models via F-statistics "
-                "(clustering PAS within %d bp)...",
-                cluster_distance,
-            )
-        else:
-            logger.info(
-                "Step 2: Evaluating PAS usage models via F-statistics..."
-            )
+        logger.info(
+            "Step 2: Evaluating PAS usage models via F-statistics "
+            "(cluster distance %d bp)...",
+            cluster_distance,
+        )
         thr = (
             f_stat_threshold
             if f_stat_threshold is not None
@@ -939,7 +888,6 @@ class CalculateCoverages:
             n_procs=n_threads,
             max_pas_count=max_pas_count,
             f_stat_threshold=thr,
-            debug=debug,
             cluster_distance=cluster_distance,
         )
 

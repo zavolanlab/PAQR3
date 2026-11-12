@@ -8,13 +8,13 @@ from typing import Any
 
 @dataclass(slots=True)
 class Region:
-    """A single genomic region (exon or intron).
+    """A genomic interval: exon, intron, segment or sub-segment.
 
     Attributes:
-        region_type: Either "exon" or "intron".
+        region_type: "exon", "intron", "segment" or "subsegment".
         chrom: Chromosome or contig name.
-        start: 1-based start coordinate (GTF convention).
-        end: 1-based end coordinate, inclusive (GTF convention).
+        start: 0-based start coordinate (BED convention).
+        end: 0-based end coordinate, exclusive (BED convention).
         strand: "+" or "-".
         exon_number: Exon index within the transcript, if applicable.
         intron_number: Intron index within the transcript, if applicable.
@@ -33,29 +33,6 @@ class Region:
     attributes: dict[str, Any] = field(default_factory=dict)
     subsegments: list[Region] = field(default_factory=list)
 
-    def to_gtf_format(self) -> str:
-        """Return a tab-delimited GTF line for this region."""
-        attr_str = (
-            "; ".join(
-                [f'{key} "{value}"' for key, value in self.attributes.items()]
-            )
-            + ";"
-        )
-        source = self.attributes.get("source", "unknown")
-        return (
-            f"{self.chrom}\t{source}\t{self.region_type}\t"
-            f"{self.start}\t{self.end}\t.\t{self.strand}\t.\t{attr_str}"
-        )
-
-    def __str__(self) -> str:
-        return (
-            f"Region({self.region_type}, "
-            f"{self.chrom}:{self.start}-{self.end}, "
-            f"{self.strand}, attributes={self.attributes})"
-        )
-
-    def __repr__(self) -> str:
-        return self.__str__()
 
 
 @dataclass(slots=True)
@@ -78,28 +55,6 @@ class Transcript:
         """Append a Region to this transcript's region list."""
         self.regions.append(region)
 
-    def to_gtf_format(self) -> str:
-        """Return a tab-delimited GTF line for this transcript.
-
-        Coordinates are derived from the min/max of all contained regions.
-        """
-        attr_str = (
-            "; ".join(
-                [f'{key} "{value}"' for key, value in self.attributes.items()]
-            )
-            + ";"
-        )
-        start = min(region.start for region in self.regions)
-        end = max(region.end for region in self.regions)
-        chrom = self.regions[0].chrom
-        source = self.attributes.get("source", "unknown")
-        return (
-            f"{chrom}\t{source}\ttranscript\t"
-            f"{start}\t{end}\t.\t{self.strand}\t.\t{attr_str}"
-        )
-
-    def __repr__(self) -> str:
-        return f"Transcript: {self.transcript_id}, Regions: {self.regions}"
 
 
 @dataclass(slots=True)
@@ -122,37 +77,3 @@ class Gene:
     def add_transcript(self, transcript: Transcript) -> None:
         """Add a Transcript to this gene, keyed by transcript ID."""
         self.transcripts[transcript.transcript_id] = transcript
-
-    def to_gtf_format(self) -> str:
-        """Return a tab-delimited GTF line for this gene.
-
-        Coordinates span all regions of all transcripts; strand and
-        chromosome are taken from the first transcript.
-        """
-        attr_str = (
-            "; ".join(
-                [f'{key} "{value}"' for key, value in self.attributes.items()]
-            )
-            + ";"
-        )
-        start = min(
-            region.start
-            for transcript in self.transcripts.values()
-            for region in transcript.regions
-        )
-        end = max(
-            region.end
-            for transcript in self.transcripts.values()
-            for region in transcript.regions
-        )
-        first_transcript = next(iter(self.transcripts.values()))
-        strand = first_transcript.strand
-        chrom = first_transcript.regions[0].chrom
-        source = self.attributes.get("source", "unknown")
-        return (
-            f"{chrom}\t{source}\tgene\t"
-            f"{start}\t{end}\t.\t{strand}\t.\t{attr_str}"
-        )
-
-    def __repr__(self) -> str:
-        return f"Gene: {self.gene_id}, Transcripts: {self.transcripts}"

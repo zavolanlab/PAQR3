@@ -8,22 +8,6 @@ from pathlib import Path
 from paqr3.pipeline import PAQR3
 from paqr3.version import __version__
 
-logging.basicConfig(
-    format="[{asctime}] {message}",
-    style="{",
-    datefmt="%Y-%m-%d %H:%M:%S",
-    level=logging.INFO,
-)
-logging.getLogger().handlers.clear()
-_handler = logging.StreamHandler()
-_handler.setFormatter(
-    logging.Formatter(
-        "[{asctime}] {message}", style="{", datefmt="%Y-%m-%d %H:%M:%S"
-    )
-)
-logging.getLogger().addHandler(_handler)
-logging.getLogger().setLevel(logging.INFO)
-
 logger = logging.getLogger(__name__)
 
 
@@ -229,12 +213,6 @@ def _add_quant_args(p: argparse.ArgumentParser) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _set_verbosity(args: argparse.Namespace) -> None:
-    """Apply the --verbosity choice to the root logger."""
-    level = logging.DEBUG if args.verbosity == "DEBUG" else logging.INFO
-    logging.getLogger().setLevel(level)
-
-
 def _require_chr_sizes(args: argparse.Namespace) -> None:
     """Exit with an error if --emit is used without --chr-sizes."""
     if args.emit:
@@ -250,7 +228,6 @@ def _require_chr_sizes(args: argparse.Namespace) -> None:
 
 def _run_segment(args: argparse.Namespace) -> None:
     """Handle the segment sub-command."""
-    _set_verbosity(args)
     _require_file(args.annotation, "--annotation")
     _require_file(args.pas_atlas, "--pas-atlas")
     logger.info("Starting PAQR3 segmentation...")
@@ -269,7 +246,6 @@ def _run_segment(args: argparse.Namespace) -> None:
 
 def _run_quant(args: argparse.Namespace) -> None:
     """Handle the quant sub-command."""
-    _set_verbosity(args)
     _require_chr_sizes(args)
     _require_file(args.segments_tsv, "--segments-tsv")
     _require_file(args.coverage_pos, "--coverage-pos")
@@ -296,7 +272,6 @@ def _run_quant(args: argparse.Namespace) -> None:
 
 def _run_full(args: argparse.Namespace) -> None:
     """Handle the full sub-command."""
-    _set_verbosity(args)
     _require_chr_sizes(args)
     _require_file(args.annotation, "--annotation")
     _require_file(args.pas_atlas, "--pas-atlas")
@@ -402,8 +377,10 @@ def main() -> None:
     p_full.set_defaults(func=_run_full)
 
     args = parser.parse_args()
+    logging.basicConfig(
+        format="[{asctime}] {message}", style="{", datefmt="%Y-%m-%d %H:%M:%S"
+    )
+    logging.getLogger().setLevel(
+        logging.DEBUG if args.verbosity == "DEBUG" else logging.INFO
+    )
     args.func(args)
-
-
-if __name__ == "__main__":
-    main()

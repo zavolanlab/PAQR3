@@ -38,6 +38,11 @@ First public release.
 - Packaging moved to `pyproject.toml` with a `src/` layout; the pipeline
   module is now `paqr3.pipeline`.
 - The F-statistic worker pool uses the `forkserver` start method.
+- BigWig output skips intervals that overlap an earlier one (e.g. from
+  overlapping genes on the same strand) or extend past the chromosome end,
+  with a warning, instead of failing.
+- `CalculateCoverages` uses the same default cluster distance (250 bp) as
+  the command line.
 
 ### Removed
 
@@ -58,5 +63,7 @@ First public release.
   measure a drop on) are now left out and reported in the log.
 - With `--f-stat-threshold 0`, segments with flat coverage were reported as
   quantified with all-zero usages; they now get status `no_drop`.
+- Downstream extension of a minus-strand gene near the chromosome start no
+  longer produces negative coordinates.
 
 [0.8.0]: https://github.com/zavolanlab/PAQR3/releases/tag/v0.8.0
