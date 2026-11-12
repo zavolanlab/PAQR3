@@ -145,7 +145,10 @@ def _add_quant_args(p: argparse.ArgumentParser) -> None:
         "-mpc",
         type=int,
         default=10,
-        help="Skip segments with more PAS than this (default: 10).",
+        help=(
+            "Skip segments with more PAS clusters (see --cluster-distance) "
+            "than this (default: 10)."
+        ),
     )
     p.add_argument(
         "--f-stat-threshold",
