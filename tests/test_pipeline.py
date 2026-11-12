@@ -135,7 +135,6 @@ class TestPAQR3Helpers:
             coverage_bw_neg=kwargs.get("bw_neg", "sample.neg.bw"),
             output_dir=kwargs.get("output_dir", "/tmp"),
             downstream_exon_extension=200,
-            merge_distance=5,
             max_pas_count=10,
         )
 
@@ -168,7 +167,6 @@ class TestRunSegment:
             coverage_bw_neg="",
             output_dir=str(tmp_path),
             downstream_exon_extension=200,
-            merge_distance=5,
             max_pas_count=10,
         )
         out = paqr3.run_segment()
@@ -183,7 +181,6 @@ class TestRunSegment:
             coverage_bw_neg="",
             output_dir=str(tmp_path),
             downstream_exon_extension=200,
-            merge_distance=5,
             max_pas_count=10,
         )
         out = paqr3.run_segment()
@@ -202,7 +199,6 @@ class TestRunSegment:
             coverage_bw_neg="",
             output_dir=str(tmp_path),
             downstream_exon_extension=200,
-            merge_distance=5,
             max_pas_count=10,
         )
         result = paqr3.run_segment()
@@ -225,7 +221,6 @@ class TestRunQuant:
             coverage_bw_neg="",
             output_dir=str(out_dir),
             downstream_exon_extension=200,
-            merge_distance=5,
             max_pas_count=10,
         )
         return paqr3.run_segment()
@@ -240,7 +235,6 @@ class TestRunQuant:
             coverage_bw_neg=test_bw_neg,
             output_dir=str(tmp_path),
             downstream_exon_extension=200,
-            merge_distance=5,
             max_pas_count=10,
             use_gzip=False,
         )
@@ -260,7 +254,6 @@ class TestRunQuant:
             coverage_bw_neg=test_bw_neg,
             output_dir=str(tmp_path),
             downstream_exon_extension=200,
-            merge_distance=5,
             max_pas_count=10,
             use_gzip=False,
         )
@@ -284,7 +277,6 @@ class TestRunQuant:
             coverage_bw_neg=test_bw_neg,
             output_dir=str(tmp_path),
             downstream_exon_extension=200,
-            merge_distance=5,
             max_pas_count=10,
             use_gzip=False,
         )
@@ -307,7 +299,6 @@ class TestRunQuant:
             coverage_bw_neg=test_bw_neg,
             output_dir=str(tmp_path),
             downstream_exon_extension=200,
-            merge_distance=5,
             max_pas_count=10,
             use_gzip=False,
         )
@@ -331,7 +322,6 @@ class TestRunQuant:
             coverage_bw_neg="different_name.bw",
             output_dir=str(tmp_path),
             downstream_exon_extension=200,
-            merge_distance=5,
             max_pas_count=10,
         )
         with pytest.raises(ValueError, match="sample name"):
@@ -354,7 +344,6 @@ class TestRunFull:
             coverage_bw_neg=test_bw_neg,
             output_dir=str(tmp_path),
             downstream_exon_extension=200,
-            merge_distance=5,
             max_pas_count=10,
             use_gzip=False,
         )
@@ -374,7 +363,6 @@ class TestRunFull:
             coverage_bw_neg=test_bw_neg,
             output_dir=str(tmp_path),
             downstream_exon_extension=200,
-            merge_distance=5,
             max_pas_count=10,
             use_gzip=False,
         )
@@ -392,7 +380,6 @@ class TestRunFull:
             coverage_bw_neg=test_bw_neg,
             output_dir=str(tmp_path),
             downstream_exon_extension=200,
-            merge_distance=5,
             max_pas_count=10,
             use_gzip=True,
         )
@@ -410,7 +397,6 @@ class TestRunFull:
             coverage_bw_neg=test_bw_neg,
             output_dir=str(tmp_path),
             downstream_exon_extension=200,
-            merge_distance=5,
             max_pas_count=10,
             use_gzip=False,
         )
@@ -428,7 +414,6 @@ class TestRunFull:
             coverage_bw_neg="different_name.bw",
             output_dir=str(tmp_path),
             downstream_exon_extension=200,
-            merge_distance=5,
             max_pas_count=10,
         )
         with pytest.raises(ValueError, match="sample name"):
@@ -583,7 +568,6 @@ class TestRunQuantExtra:
             coverage_bw_neg="",
             output_dir=str(out_dir),
             downstream_exon_extension=200,
-            merge_distance=5,
             max_pas_count=10,
         )
         return paqr3.run_segment()
@@ -598,7 +582,6 @@ class TestRunQuantExtra:
             coverage_bw_neg=test_bw_neg,
             output_dir=str(tmp_path),
             downstream_exon_extension=200,
-            merge_distance=5,
             max_pas_count=10,
             use_gzip=False,
         )
@@ -621,7 +604,6 @@ class TestRunQuantExtra:
             coverage_bw_neg=test_bw_neg,
             output_dir=str(tmp_path),
             downstream_exon_extension=200,
-            merge_distance=5,
             max_pas_count=10,
             use_gzip=False,
         )
@@ -649,7 +631,6 @@ class TestRunQuantExtra:
             coverage_bw_neg=test_bw_neg,
             output_dir=str(tmp_path),
             downstream_exon_extension=200,
-            merge_distance=5,
             max_pas_count=10,
             emit=["mean_cov"],
             chr_sizes_file=chr_sizes_path,
@@ -674,7 +655,6 @@ class TestRunQuantExtra:
             coverage_bw_neg=test_bw_neg,
             output_dir=str(tmp_path),
             downstream_exon_extension=200,
-            merge_distance=5,
             max_pas_count=10,
             emit=["observed"],
             chr_sizes_file=chr_sizes_path,
@@ -705,7 +685,6 @@ def results(tmp_path_factory, synthetic_data):
             coverage_bw_neg=s["bw_neg"],
             output_dir=str(out_dir),
             downstream_exon_extension=200,
-            merge_distance=5,
             max_pas_count=10,
             use_gzip=False,
         )

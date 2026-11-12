@@ -101,20 +101,6 @@ class TestSegmentArgParsing:
             _, kwargs = mock_cls.call_args
             assert kwargs["downstream_exon_extension"] == 500
 
-    def test_merge_distance_passed(self, test_gtf, test_atlas, tmp_path):
-        with patch("paqr3.cli.PAQR3") as mock_cls:
-            mock_instance = MagicMock()
-            mock_cls.return_value = mock_instance
-            _run([
-                "segment",
-                "--annotation", test_gtf,
-                "--pas-atlas", test_atlas,
-                "--output-dir", str(tmp_path),
-                "--merge-distance", "10",
-            ])
-            _, kwargs = mock_cls.call_args
-            assert kwargs["merge_distance"] == 10
-
 
 # ---------------------------------------------------------------------------
 # Argument parsing — quant subcommand
@@ -270,6 +256,22 @@ class TestFullArgParsing:
             ])
             _, kwargs = mock_cls.call_args
             assert kwargs["posterior_usage_weight"] == pytest.approx(0.3)
+
+    @pytest.mark.parametrize("weight", ["-0.1", "1.5"])
+    def test_posterior_weight_out_of_range_exits(
+        self, test_gtf, test_atlas, tmp_path, weight
+    ):
+        with pytest.raises(SystemExit) as exc:
+            _run([
+                "full",
+                "--annotation", test_gtf,
+                "--pas-atlas", test_atlas,
+                "--coverage-pos", test_gtf,
+                "--coverage-neg", test_gtf,
+                "--output-dir", str(tmp_path),
+                "--posterior-usage-weight", weight,
+            ])
+        assert exc.value.code == 2
 
     def test_threads_forwarded(
         self, test_gtf, test_atlas, test_bw_pos, test_bw_neg, tmp_path

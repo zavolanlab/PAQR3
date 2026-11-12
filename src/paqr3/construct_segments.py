@@ -1,21 +1,21 @@
 """Construct genomic segments and sub-segments for PAQR3 analysis."""
 
 import bisect
+import gzip
 import logging
 from collections import defaultdict
 
 import pandas as pd  # type: ignore
 from gtfparse import read_gtf  # type: ignore
 from intervaltree import Interval, IntervalTree  # type: ignore
-from pybedtools import BedTool  # type: ignore
 
 from paqr3.models import Gene, Region, Transcript
 
 logger = logging.getLogger(__name__)
 
-# 0-based index of the RPM column in the PAS BED file (column 5 in
-# 1-based BED notation). Configurable here if the atlas format changes.
-_PAS_RPM_COL: int = 4
+# PAS atlas BED columns used: chrom, start, end, name, score (= RPM),
+# strand (BED columns 1-6).
+_ATLAS_COLUMNS: list[str] = ["chrom", "start", "end", "name", "rpm", "strand"]
 
 # Maps segment_origin values to single-letter type prefixes used in IDs.
 # "EX" -> regular exon, "IN" -> intron, "TE" -> the gene's single terminal-
@@ -31,6 +31,54 @@ _GENE_SKIP_COLS: frozenset[str] = frozenset(
 )
 _TX_SKIP_COLS: frozenset[str] = _GENE_SKIP_COLS | {"gene_id"}
 _EXON_SKIP_COLS: frozenset[str] = _TX_SKIP_COLS | {"transcript_id"}
+
+
+def _read_pas_atlas(path: str) -> pd.DataFrame:
+    """Read a PAS atlas BED file.
+
+    Uses BED columns 1-6 (chrom, start, end, name, score = RPM, strand);
+    leading "#", "track" and "browser" header lines are skipped; the file
+    may be gzip-compressed (".gz"). A missing or
+    non-numeric score counts as RPM 0, a missing name as ".", a missing
+    strand as ".".
+
+    Args:
+        path: Path to the BED file.
+
+    Returns:
+        DataFrame with columns _ATLAS_COLUMNS.
+    """
+    opener = gzip.open if path.endswith(".gz") else open
+    n_header = 0
+    with opener(path, "rt") as fh:
+        for line in fh:
+            if not line.startswith(("#", "track", "browser")):
+                break
+            n_header += 1
+    df = pd.read_csv(
+        path,
+        sep="\t",
+        header=None,
+        skiprows=n_header,
+        dtype=str,
+        keep_default_na=False,
+    )
+    df = df.reindex(columns=range(6))
+    df.columns = _ATLAS_COLUMNS
+    df["start"] = df["start"].astype("int64")
+    df["end"] = df["end"].astype("int64")
+    rpm = pd.to_numeric(df["rpm"], errors="coerce")
+    n_bad = int(rpm.isna().sum())
+    if n_bad:
+        logger.warning(
+            "%d PAS atlas entries have a missing or non-numeric score "
+            "(column 5); their RPM is set to 0.",
+            n_bad,
+        )
+    df["rpm"] = rpm.fillna(0.0)
+    df["name"] = df["name"].fillna(".")
+    df["strand"] = df["strand"].fillna(".")
+    return df.reset_index(drop=True)
 
 
 def _examples(names: set[str], n: int = 3) -> str:
@@ -72,7 +120,7 @@ class ConstructSegments:
             gene boundaries downstream.
         genes: Mapping from gene ID to Gene after parsing.
         gene_mapping: Original gene ID to integer unique gene ID.
-        pas_df: DataFrame of merged PAS sites from process_pas_atlas().
+        pas_df: DataFrame of PAS from process_pas_atlas().
     """
 
     def __init__(
@@ -579,170 +627,80 @@ class ConstructSegments:
 
             gene.segments = segments
 
-    def process_pas_atlas(
-        self, merge_distance: int = 5
-    ) -> dict[tuple[str, str], IntervalTree]:
-        """Read and merge the PAS atlas, then build interval trees.
+    def process_pas_atlas(self) -> dict[tuple[str, str], IntervalTree]:
+        """Read the PAS atlas and build per-(chrom, strand) interval trees.
 
-        Sites within merge_distance on the same chrom/strand are merged
-        into a cluster; the cluster stores the mean RPM and the
-        highest-RPM site as rep_cs. Results are stored in self.pas_df.
+        Each atlas entry becomes one PAS. Entries on the same chrom and
+        strand that overlap or touch (no base between them) cannot be
+        told apart by coverage, so they are combined into one PAS: its
+        extent is their union, its atlas_rpm the sum of their RPMs and
+        its name that of the highest-RPM entry. Nearby but separate
+        entries are kept apart; grouping of close PAS for the usage
+        model happens at quantification (--cluster-distance).
 
-        Args:
-            merge_distance: Max gap in bp between sites to merge.
+        Results are stored in self.pas_df (columns pas_id, chrom, start,
+        end, strand, atlas_rpm, rep_cs).
 
         Returns:
-            Dict mapping (chrom, strand) to an IntervalTree of merged
-            PAS intervals; each interval's data is the integer pas_id.
+            Dict mapping (chrom, strand) to an IntervalTree of PAS
+            intervals; each interval's data is the integer pas_id.
         """
         logger.info("Reading PAS atlas...")
-        pas_bed = BedTool(self.pas_atlas_file)
+        atlas = _read_pas_atlas(self.pas_atlas_file)
 
-        pas_sorted = sorted(
-            pas_bed, key=lambda p: (p.chrom, p.strand, int(p.start))
+        atlas = atlas.sort_values(
+            ["chrom", "strand", "start", "end"], kind="stable"
+        ).reset_index(drop=True)
+        by_strand = atlas.groupby(["chrom", "strand"], sort=False)
+        prev_max_end = by_strand["end"].cummax().groupby(
+            [atlas["chrom"], atlas["strand"]]
+        ).shift()
+        atlas["group"] = (
+            prev_max_end.isna() | (atlas["start"] > prev_max_end)
+        ).cumsum()
+
+        rep = atlas.loc[
+            atlas.groupby("group")["rpm"].idxmax(), ["group", "name", "start", "end"]
+        ].set_index("group")
+        merged = atlas.groupby("group", sort=False).agg(
+            chrom=("chrom", "first"),
+            strand=("strand", "first"),
+            start=("start", "min"),
+            end=("end", "max"),
+            atlas_rpm=("rpm", "sum"),
+            n_sites=("rpm", "size"),
         )
+        rep_pos = (rep["start"] + rep["end"]) // 2
+        rep_pos = rep_pos.where(rep["end"] != rep["start"], rep["start"])
+        fallback = (
+            merged["chrom"] + ":" + rep_pos.astype(str) + ":" + merged["strand"]
+        )
+        named = rep["name"].notna() & ~rep["name"].isin(["", "."])
+        merged["rep_cs"] = rep["name"].where(named, fallback)
 
-        logger.info("Merging PAS sites within %d bp...", merge_distance)
-        merged_sites: list[tuple[str, int, int, str, float, str]] = []
-        current_chrom: str | None = None
-        current_strand: str | None = None
-        current_start: int | None = None
-        current_end: int | None = None
-        rpm_values: list[float] = []
-        rep_start: int | None = None
-        rep_end: int | None = None
-        rep_rpm: float | None = None
-        rep_name: str | None = None
-
-        for pas in pas_sorted:
-            chrom = pas.chrom
-            start = int(pas.start)
-            end = int(pas.end)
-            strand = pas.strand
-            try:
-                rpm = float(pas.fields[_PAS_RPM_COL])
-            except ValueError:
-                rpm = 0.0
-            except IndexError:
-                logger.warning(
-                    "PAS entry %s:%s-%s has no column %d; "
-                    "defaulting RPM to 0.0",
-                    pas.chrom,
-                    pas.start,
-                    pas.end,
-                    _PAS_RPM_COL + 1,
-                )
-                rpm = 0.0
-            try:
-                name: str | None = pas.fields[3] or None
-            except IndexError:
-                name = None
-
-            if current_start is None:
-                current_chrom = chrom
-                current_strand = strand
-                current_start = start
-                current_end = end
-                rpm_values = [rpm]
-                rep_start, rep_end, rep_rpm, rep_name = start, end, rpm, name
-            elif (
-                current_end is not None
-                and chrom == current_chrom
-                and strand == current_strand
-                and start - current_end <= merge_distance
-            ):
-                current_end = max(current_end, end)
-                rpm_values.append(rpm)
-                if rep_rpm is None or rpm > rep_rpm:
-                    rep_start, rep_end, rep_rpm, rep_name = (
-                        start, end, rpm, name
-                    )
-            else:
-                assert current_chrom is not None
-                assert current_strand is not None
-                assert current_start is not None
-                assert current_end is not None
-                assert rep_start is not None
-                assert rep_end is not None
-                mean_rpm = sum(rpm_values) / len(rpm_values)
-                if rep_name and rep_name != ".":
-                    rep_cs = rep_name
-                else:
-                    rep_pos = (
-                        rep_start
-                        if rep_end == rep_start
-                        else (rep_start + rep_end) // 2
-                    )
-                    rep_cs = f"{current_chrom}:{rep_pos}:{current_strand}"
-                merged_sites.append(
-                    (
-                        current_chrom,
-                        current_start,
-                        current_end,
-                        current_strand,
-                        mean_rpm,
-                        rep_cs,
-                    )
-                )
-                current_chrom = chrom
-                current_strand = strand
-                current_start = start
-                current_end = end
-                rpm_values = [rpm]
-                rep_start, rep_end, rep_rpm, rep_name = start, end, rpm, name
-
-        if current_start is not None:
-            assert current_chrom is not None
-            assert current_strand is not None
-            assert current_end is not None
-            assert rep_start is not None
-            assert rep_end is not None
-            mean_rpm = sum(rpm_values) / len(rpm_values)
-            if rep_name and rep_name != ".":
-                rep_cs = rep_name
-            else:
-                rep_pos = (
-                    rep_start
-                    if rep_end == rep_start
-                    else (rep_start + rep_end) // 2
-                )
-                rep_cs = f"{current_chrom}:{rep_pos}:{current_strand}"
-            merged_sites.append(
-                (
-                    current_chrom,
-                    current_start,
-                    current_end,
-                    current_strand,
-                    mean_rpm,
-                    rep_cs,
-                )
+        n_combined = int((merged["n_sites"] > 1).sum())
+        if n_combined:
+            logger.warning(
+                "%d PAS were formed from overlapping or book-ended atlas "
+                "entries (%d entries in total); their RPMs were summed.",
+                n_combined,
+                int(merged.loc[merged["n_sites"] > 1, "n_sites"].sum()),
             )
+
+        merged = merged.reset_index(drop=True)
+        merged.insert(0, "pas_id", range(1, len(merged) + 1))
+        self.pas_df = merged[
+            ["pas_id", "chrom", "start", "end", "strand", "atlas_rpm", "rep_cs"]
+        ]
 
         pas_trees: dict[tuple[str, str], IntervalTree] = {}
-        pas_records: list[list] = []
-        unique_pas_id = 1
-        for chrom, start, end, strand, atlas_rpm, rep_cs in merged_sites:
-            pas_id = unique_pas_id
-            pas_records.append(
-                [pas_id, chrom, start, end, strand, atlas_rpm, rep_cs]
+        for row in self.pas_df.itertuples(index=False):
+            key = (row.chrom, row.strand)
+            if key not in pas_trees:
+                pas_trees[key] = IntervalTree()
+            pas_trees[key].add(
+                Interval(int(row.start), int(row.end), data=int(row.pas_id))
             )
-            if (chrom, strand) not in pas_trees:
-                pas_trees[(chrom, strand)] = IntervalTree()
-            pas_trees[(chrom, strand)].add(Interval(start, end, data=pas_id))
-            unique_pas_id += 1
-
-        self.pas_df = pd.DataFrame(
-            pas_records,
-            columns=[
-                "pas_id",
-                "chrom",
-                "start",
-                "end",
-                "strand",
-                "atlas_rpm",
-                "rep_cs",
-            ],
-        )
         return pas_trees
 
     def identify_pas_in_segments(
@@ -751,10 +709,15 @@ class ConstructSegments:
     ) -> None:
         """Overlap segments with PAS sites and build sub-segments.
 
-        Splits each segment at PAS boundaries; each sub-segment gets
-        the ID of the PAS it precedes, with "." for the trailing piece.
-        Sub-segment order follows transcript direction. Results stored
-        in segment.subsegments.
+        The PAS fully contained in a segment cut it into gaps. In
+        transcript direction, the gap upstream of each PAS becomes the
+        sub-segment carrying that PAS's ID; the gap downstream of the
+        last PAS is the trailing sub-segment ("."). A PAS with no base
+        upstream of it inside the segment (it sits on the segment's 5'
+        edge) has no sub-segment to measure a drop on and is left out.
+        Sub-segments are numbered in transcript direction and stored in
+        segment.subsegments; the kept PAS IDs in
+        segment.attributes["overlapping_pas"].
 
         Args:
             pas_trees: Interval trees from process_pas_atlas, keyed by
@@ -764,6 +727,7 @@ class ConstructSegments:
             "Identifying PAS overlaps with segments and "
             "constructing subsegments..."
         )
+        n_edge_pas = 0
 
         for gene in self.genes.values():
             for segment in gene.segments:
@@ -771,92 +735,80 @@ class ConstructSegments:
                 strand = segment.strand
                 seg_start = segment.start
                 seg_end = segment.end
+                segment.attributes["overlapping_pas"] = []
 
-                overlapping_pas_ids: list[int] = []
-                subsegments: list[Region] = []
-
-                # Cache the lookup key to avoid constructing the tuple
-                # twice (once for `in`, once for indexing).
-                key = (chrom, strand)
-                if key in pas_trees:
-                    intervals = pas_trees[key][seg_start:seg_end]
-                    contained = [
+                tree = pas_trees.get((chrom, strand))
+                if tree is None:
+                    continue
+                pas = sorted(
+                    (
                         iv
-                        for iv in intervals
+                        for iv in tree[seg_start:seg_end]
                         if iv.begin >= seg_start and iv.end <= seg_end
-                    ]
-                    if contained:
-                        sorted_intervals = sorted(
-                            contained, key=lambda x: x.begin
-                        )
-                        current_start = seg_start
-                        for iv in sorted_intervals:
-                            iv_start = iv.begin
-                            iv_end = iv.end
-                            pas_id = iv.data
-
-                            if iv_start > current_start:
-                                subsegments.append(
-                                    Region(
-                                        region_type="subsegment",
-                                        chrom=chrom,
-                                        start=current_start,
-                                        end=iv_start,
-                                        strand=strand,
-                                        attributes={
-                                            "gene_id": gene.gene_id,
-                                            "segment_id": (
-                                                segment.attributes[
-                                                    "segment_number"
-                                                ]
-                                            ),
-                                            "strand": strand,
-                                            "pas_id": None,
-                                        },
-                                    )
-                                )
-                            current_start = iv_end
-                            overlapping_pas_ids.append(pas_id)
-
-                        if current_start < seg_end:
-                            subsegments.append(
-                                Region(
-                                    region_type="subsegment",
-                                    chrom=chrom,
-                                    start=current_start,
-                                    end=seg_end,
-                                    strand=strand,
-                                    attributes={
-                                        "gene_id": gene.gene_id,
-                                        "segment_id": (
-                                            segment.attributes[
-                                                "segment_number"
-                                            ]
-                                        ),
-                                        "strand": strand,
-                                        "pas_id": None,
-                                    },
-                                )
-                            )
-
-                if not subsegments:
-                    segment.attributes["overlapping_pas"] = []
+                    ),
+                    key=lambda iv: iv.begin,
+                )
+                if not pas:
                     continue
 
+                # Genomic gaps around the PAS: gaps[k] lies between PAS k-1
+                # and PAS k (gaps[0] before the first, gaps[-1] after the
+                # last). Atlas PAS never overlap (see process_pas_atlas).
+                bounds = (
+                    [seg_start]
+                    + [x for iv in pas for x in (iv.begin, iv.end)]
+                    + [seg_end]
+                )
+                gaps = list(zip(bounds[::2], bounds[1::2], strict=True))
+                pas_ids = [iv.data for iv in pas]
+                # Label each gap with the PAS immediately downstream of
+                # it in transcript direction ("." for the trailing gap).
                 if strand == "-":
-                    subsegments.reverse()
-                    overlapping_pas_ids.reverse()
+                    labels = ["."] + pas_ids
+                    gaps.reverse()
+                    labels.reverse()
+                else:
+                    labels = pas_ids + ["."]
 
-                for i, sub in enumerate(subsegments):
-                    sub.attributes["subsegment_number"] = i + 1
-                    sub.attributes["pas_id"] = (
-                        overlapping_pas_ids[i]
-                        if i < len(overlapping_pas_ids)
-                        else "."
+                subsegments: list[Region] = []
+                kept: list[int] = []
+                for (start, end), label in zip(gaps, labels, strict=True):
+                    if end <= start:
+                        if label != ".":
+                            n_edge_pas += 1
+                        continue
+                    subsegments.append(
+                        Region(
+                            region_type="subsegment",
+                            chrom=chrom,
+                            start=start,
+                            end=end,
+                            strand=strand,
+                            attributes={
+                                "gene_id": gene.gene_id,
+                                "segment_id": (
+                                    segment.attributes["segment_number"]
+                                ),
+                                "strand": strand,
+                                "subsegment_number": len(subsegments) + 1,
+                                "pas_id": label,
+                            },
+                        )
                     )
+                    if label != ".":
+                        kept.append(label)
 
-                segment.attributes["overlapping_pas"] = overlapping_pas_ids
+                if not kept:
+                    continue  # only edge PAS: segment has nothing to quantify
+                segment.attributes["overlapping_pas"] = kept
                 segment.subsegments = subsegments
+
+        if n_edge_pas:
+            logger.info(
+                "%d PAS lie on the 5' edge of their segment (no upstream "
+                "sub-segment) and are not quantified.",
+                n_edge_pas,
+            )
 
     def _assign_segment_ids(self) -> dict[tuple[str, int], str]:
         """Map (gene_id, segment_number) to a segment ID string.
@@ -1081,7 +1033,7 @@ class ConstructSegments:
             out_genes_bed: Output path for the genes BED file.
             out_segments_bed: Output path for the segments BED file.
             out_subsegments_bed: Output path for the sub-segments BED.
-            out_pas_bed: Output path for the merged PAS BED file.
+            out_pas_bed: Output path for the PAS BED file.
         """
         gene_mapping: dict[str, int] = {}
         unique_gene_id = 1
@@ -1186,14 +1138,10 @@ class ConstructSegments:
         )
         self.gene_mapping = gene_mapping
 
-    def compute(self, merge_distance: int = 5) -> None:
+    def compute(self) -> None:
         """Run all in-memory segmentation steps without writing files.
 
         Call this before create_segments_tsv.
-
-        Args:
-            merge_distance: Max gap in bp for merging adjacent PAS
-                sites in the atlas.
         """
         logger.info("Reading annotation GTF...")
         gtf_data = read_gtf(self.annotation_file, result_type="pandas")
@@ -1214,9 +1162,9 @@ class ConstructSegments:
         self.construct_segments()
 
         logger.info(
-            "Processing PAS atlas and building merged PAS interval tree..."
+            "Processing PAS atlas and building PAS interval trees..."
         )
-        pas_trees = self.process_pas_atlas(merge_distance)
+        pas_trees = self.process_pas_atlas()
         self._check_chrom_names()
 
         logger.info(
@@ -1227,7 +1175,6 @@ class ConstructSegments:
     def run(
         self,
         out_tsv: str | None = None,
-        merge_distance: int = 5,
         out_debug_prefix: str | None = None,
     ) -> pd.DataFrame:
         """Run the full segmentation pipeline.
@@ -1237,13 +1184,12 @@ class ConstructSegments:
 
         Args:
             out_tsv: Output path for the segments TSV; None to skip.
-            merge_distance: Max gap in bp for merging adjacent PAS.
             out_debug_prefix: Path prefix for debug BED files.
 
         Returns:
             The segments table (see create_segments_tsv).
         """
-        self.compute(merge_distance)
+        self.compute()
         return self.create_segments_tsv(
             out_tsv, out_debug_prefix=out_debug_prefix
         )

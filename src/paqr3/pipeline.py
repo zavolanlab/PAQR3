@@ -264,10 +264,9 @@ class PAQR3:
         coverage_bw_neg: str,
         output_dir: str,
         downstream_exon_extension: int,
-        merge_distance: int,
         max_pas_count: int,
-        f_stat_threshold: int = 100,
-        posterior_usage_weight: float = 0.1,
+        f_stat_threshold: float = 100.0,
+        posterior_usage_weight: float = 0.5,
         pas_cluster_distance: int = 250,
         n_threads: int = 1,
         emit: list[str] | None = None,
@@ -280,7 +279,6 @@ class PAQR3:
         self.coverage_bw_neg = coverage_bw_neg
         self.output_dir = output_dir
         self.downstream_exon_extension = downstream_exon_extension
-        self.merge_distance = merge_distance
         self.max_pas_count = max_pas_count
         self.f_stat_threshold = f_stat_threshold
         self.posterior_usage_weight = posterior_usage_weight
@@ -382,7 +380,6 @@ class PAQR3:
         )
         cs.run(
             segments_tsv,
-            merge_distance=self.merge_distance,
             out_debug_prefix=debug_prefix,
         )
         logger.info("Segmentation complete. Output: %s", segments_tsv)
@@ -447,7 +444,6 @@ class PAQR3:
             self.downstream_exon_extension,
         )
         seg_df = cs.run(
-            merge_distance=self.merge_distance,
             out_debug_prefix=debug_prefix,
         )
         self._quantify(seg_df, sname, results_dir)

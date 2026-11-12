@@ -17,7 +17,6 @@ dependencies = [
     "intervaltree",
     "numpy>=1.20",
     "pandas>=1.5",
-    "pybedtools",
     "pyBigWig",
 ]
 keywords = ["bioinformatics", "polyadenylation", "poly(A) site", "RNA-Seq", "quantification"]

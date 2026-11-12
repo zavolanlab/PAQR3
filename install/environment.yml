@@ -8,7 +8,6 @@ dependencies:
   - numpy>=1.20.0
   - intervaltree
   - gtfparse
-  - pybedtools
   - pybigwig
   - pigz
   - pip >=20.2.3

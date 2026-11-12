@@ -17,7 +17,7 @@ class CalculatePosteriorUsage:
         weight: Mixing weight for observed RPM. Must be in [0, 1].
     """
 
-    def __init__(self, weight: float = 0.1) -> None:
+    def __init__(self, weight: float = 0.5) -> None:
         self.weight = weight
 
     def compute(self, usage_df: pd.DataFrame) -> pd.DataFrame:

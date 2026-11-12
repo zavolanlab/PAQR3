@@ -33,6 +33,14 @@ def _require_file(path: str, flag: str) -> None:
         sys.exit(1)
 
 
+def _unit_interval(value: str) -> float:
+    """argparse type: a float in [0, 1]."""
+    x = float(value)
+    if not 0.0 <= x <= 1.0:
+        raise argparse.ArgumentTypeError(f"must be between 0 and 1, got {value}")
+    return x
+
+
 # ---------------------------------------------------------------------------
 # Shared argument groups
 # ---------------------------------------------------------------------------
@@ -123,13 +131,6 @@ def _add_segment_args(p: argparse.ArgumentParser) -> None:
         default=200,
         help="Bases to extend terminal exons downstream (default: 200).",
     )
-    p.add_argument(
-        "--merge-distance",
-        "-md",
-        type=int,
-        default=5,
-        help="Merge PAS sites within this distance in bp (default: 5; 0 to disable).",
-    )
 
 
 def _add_quant_args(p: argparse.ArgumentParser) -> None:
@@ -165,16 +166,24 @@ def _add_quant_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--f-stat-threshold",
         "-fst",
-        type=int,
-        default=100,
-        help="F-statistic threshold for PAS usage (default: 100).",
+        type=float,
+        default=100.0,
+        help=(
+            "Minimum F-statistic of a PAS usage pattern for a multi-PAS "
+            "segment to be quantified (default: 100)."
+        ),
     )
     p.add_argument(
         "--posterior-usage-weight",
         "-puw",
-        type=float,
-        default=0.1,
-        help="Weight for observed RPM in posterior blending (default: 0.1).",
+        type=_unit_interval,
+        default=0.5,
+        help=(
+            "Weight w of the observed (coverage-derived) RPM in the "
+            "posterior: posterior_rpm = w * observed_rpm + (1 - w) * "
+            "atlas_rpm. Between 0 (atlas only) and 1 (data only); "
+            "default: 0.5."
+        ),
     )
     p.add_argument(
         "--cluster-distance",
@@ -252,7 +261,6 @@ def _run_segment(args: argparse.Namespace) -> None:
         coverage_bw_neg="",
         output_dir=args.output_dir,
         downstream_exon_extension=args.downstream_exon_extension,
-        merge_distance=args.merge_distance,
         max_pas_count=0,
         emit=args.emit,
     )
@@ -274,7 +282,6 @@ def _run_quant(args: argparse.Namespace) -> None:
         coverage_bw_neg=args.coverage_neg,
         output_dir=args.output_dir,
         downstream_exon_extension=0,
-        merge_distance=0,
         max_pas_count=args.max_pas_count,
         f_stat_threshold=args.f_stat_threshold,
         posterior_usage_weight=args.posterior_usage_weight,
@@ -303,7 +310,6 @@ def _run_full(args: argparse.Namespace) -> None:
         coverage_bw_neg=args.coverage_neg,
         output_dir=args.output_dir,
         downstream_exon_extension=args.downstream_exon_extension,
-        merge_distance=args.merge_distance,
         max_pas_count=args.max_pas_count,
         f_stat_threshold=args.f_stat_threshold,
         posterior_usage_weight=args.posterior_usage_weight,
@@ -347,8 +353,9 @@ def main() -> None:
         "segment",
         help="Run annotation-based segmentation only.",
         description=(
-            "Parse a GTF annotation, extend terminal exons, merge PAS "
-            "sites and build sub-segments.  Produces a segments TSV "
+            "Parse a GTF annotation, extend terminal exons, split genes "
+            "into segments and sub-segments at atlas PAS.  Produces a "
+            "segments TSV "
             "(plus debug BEDs when --emit debug is set)."
         ),
     )

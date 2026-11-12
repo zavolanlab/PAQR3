@@ -1,5 +1,6 @@
 """Unit tests for paqr3.construct_segments."""
 
+import gzip
 import os
 import pathlib
 
@@ -440,33 +441,42 @@ class TestProcessPasAtlas:
             ["chr1", 2000, 2010, "cs2", 30.0, "+"],
         ])
         cs = ConstructSegments("", bed, 200)
-        trees = cs.process_pas_atlas(merge_distance=5)
+        trees = cs.process_pas_atlas()
 
         assert cs.pas_df is not None
         assert len(cs.pas_df) == 2
         assert ("chr1", "+") in trees
 
-    def test_nearby_sites_merged(self, tmp_path):
+    def test_nearby_sites_kept_separate(self, tmp_path):
+        # A 1 bp gap is enough to keep two atlas sites apart.
         bed = str(tmp_path / "atlas.bed")
-        # Gap of 3 bp, within merge_distance=5
         _write_bed(bed, [
             ["chr1", 1000, 1005, "cs1", 40.0, "+"],
-            ["chr1", 1008, 1012, "cs2", 60.0, "+"],
+            ["chr1", 1006, 1012, "cs2", 60.0, "+"],
         ])
         cs = ConstructSegments("", bed, 200)
-        cs.process_pas_atlas(merge_distance=5)
-        assert len(cs.pas_df) == 1
-
-    def test_distant_sites_not_merged(self, tmp_path):
-        bed = str(tmp_path / "atlas.bed")
-        # Gap of 10 bp, beyond merge_distance=5
-        _write_bed(bed, [
-            ["chr1", 1000, 1005, "cs1", 40.0, "+"],
-            ["chr1", 1015, 1020, "cs2", 60.0, "+"],
-        ])
-        cs = ConstructSegments("", bed, 200)
-        cs.process_pas_atlas(merge_distance=5)
+        cs.process_pas_atlas()
         assert len(cs.pas_df) == 2
+
+    @pytest.mark.parametrize("second_start", [1005, 1003])  # touch, overlap
+    def test_touching_or_overlapping_sites_combined(
+        self, tmp_path, caplog, second_start
+    ):
+        bed = str(tmp_path / "atlas.bed")
+        _write_bed(bed, [
+            ["chr1", 1000, 1005, "cs_low", 20.0, "+"],
+            ["chr1", second_start, 1012, "cs_high", 80.0, "+"],
+            ["chr1", 2000, 2005, "cs_other", 10.0, "+"],
+        ])
+        cs = ConstructSegments("", bed, 200)
+        with caplog.at_level("WARNING"):
+            cs.process_pas_atlas()
+        assert len(cs.pas_df) == 2
+        first = cs.pas_df.iloc[0]
+        assert (first["start"], first["end"]) == (1000, 1012)
+        assert first["atlas_rpm"] == pytest.approx(100.0)  # summed
+        assert first["rep_cs"] == "cs_high"  # highest-RPM entry
+        assert "1 PAS were formed from overlapping or book-ended" in caplog.text
 
     def test_different_strands_not_merged(self, tmp_path):
         bed = str(tmp_path / "atlas.bed")
@@ -475,7 +485,7 @@ class TestProcessPasAtlas:
             ["chr1", 1000, 1005, "cs2", 60.0, "-"],
         ])
         cs = ConstructSegments("", bed, 200)
-        trees = cs.process_pas_atlas(merge_distance=5)
+        trees = cs.process_pas_atlas()
         assert len(cs.pas_df) == 2
         assert ("chr1", "+") in trees
         assert ("chr1", "-") in trees
@@ -494,26 +504,6 @@ class TestProcessPasAtlas:
         cs.process_pas_atlas()
         rep_cs = cs.pas_df.iloc[0]["rep_cs"]
         assert rep_cs.startswith("chr1:")
-
-    def test_mean_rpm_on_merge(self, tmp_path):
-        bed = str(tmp_path / "atlas.bed")
-        _write_bed(bed, [
-            ["chr1", 1000, 1005, ".", 40.0, "+"],
-            ["chr1", 1007, 1012, ".", 60.0, "+"],
-        ])
-        cs = ConstructSegments("", bed, 200)
-        cs.process_pas_atlas(merge_distance=5)
-        assert cs.pas_df.iloc[0]["atlas_rpm"] == pytest.approx(50.0)
-
-    def test_highest_rpm_site_chosen_as_rep(self, tmp_path):
-        bed = str(tmp_path / "atlas.bed")
-        _write_bed(bed, [
-            ["chr1", 1000, 1005, "cs_low", 20.0, "+"],
-            ["chr1", 1007, 1012, "cs_high", 80.0, "+"],
-        ])
-        cs = ConstructSegments("", bed, 200)
-        cs.process_pas_atlas(merge_distance=5)
-        assert cs.pas_df.iloc[0]["rep_cs"] == "cs_high"
 
     def test_pas_df_columns(self, tmp_path):
         bed = str(tmp_path / "atlas.bed")
@@ -600,7 +590,7 @@ class TestComputeOnRealData:
         cs = ConstructSegments(
             test_gtf, test_atlas, downstream_exon_extension=200
         )
-        cs.compute(merge_distance=5)
+        cs.compute()
         return cs
 
     def test_genes_parsed(self, computed_cs):
@@ -640,7 +630,7 @@ class TestComputeOnRealData:
     def test_run_writes_tsv(self, tmp_path, test_gtf, test_atlas):
         cs = ConstructSegments(test_gtf, test_atlas, downstream_exon_extension=200)
         out_tsv = str(tmp_path / "segments.tsv")
-        cs.run(out_tsv=out_tsv, merge_distance=5)
+        cs.run(out_tsv=out_tsv)
 
         assert os.path.exists(out_tsv)
         df = pd.read_csv(out_tsv, sep="\t")
@@ -653,21 +643,21 @@ class TestComputeOnRealData:
 
     def test_run_without_tsv_still_populates(self, test_gtf, test_atlas):
         cs = ConstructSegments(test_gtf, test_atlas, downstream_exon_extension=200)
-        cs.run(out_tsv=None, merge_distance=5)
+        cs.run(out_tsv=None)
         assert cs.pas_df is not None
         assert len(cs.genes) > 0
 
     def test_debug_beds_written(self, tmp_path, test_gtf, test_atlas):
         prefix = str(tmp_path / "dbg")
         cs = ConstructSegments(test_gtf, test_atlas, downstream_exon_extension=200)
-        cs.run(out_tsv=None, merge_distance=5, out_debug_prefix=prefix)
+        cs.run(out_tsv=None, out_debug_prefix=prefix)
         for suffix in ("_genes.bed", "_segments.bed",
                        "_subsegments.bed", "_pas.bed"):
             assert os.path.exists(prefix + suffix)
 
     def test_write_segments_pas_to_bed(self, tmp_path, test_gtf, test_atlas):
         cs = ConstructSegments(test_gtf, test_atlas, downstream_exon_extension=200)
-        cs.compute(merge_distance=5)
+        cs.compute()
         # Inject a gene with no transcripts to cover the else branch (line 1008)
         cs.genes["_EMPTY_GENE_"] = Gene("_EMPTY_GENE_")
         out_genes = str(tmp_path / "genes.bed")
@@ -844,6 +834,16 @@ class TestProcessPasAtlasErrorPaths:
         assert cs.pas_df is not None
         assert cs.pas_df.iloc[0]["atlas_rpm"] == pytest.approx(0.0)
 
+    def test_comment_and_track_lines_skipped(self, tmp_path):
+        bed = tmp_path / "atlas.bed"
+        bed.write_text(
+            "# comment\ntrack name=atlas\nbrowser position chr1:1-100\n"
+            "chr1\t100\t110\tcs1\t5.0\t+\n"
+        )
+        cs = ConstructSegments("", str(bed), 200)
+        cs.process_pas_atlas()
+        assert cs.pas_df["rep_cs"].tolist() == ["cs1"]
+
     def test_three_col_bed_defaults(self, tmp_path):
         bed = str(tmp_path / "short.bed")
         _write_bed(bed, [["chr1", 100, 200]])
@@ -861,7 +861,7 @@ class TestProcessPasAtlasErrorPaths:
             ["chr1", 300, 310, "cs2", 60.0, "+"],
         ])
         cs = ConstructSegments("", bed, 200)
-        cs.process_pas_atlas(merge_distance=5)
+        cs.process_pas_atlas()
         assert cs.pas_df is not None
         assert len(cs.pas_df) == 2
         assert cs.pas_df.iloc[0]["rep_cs"].startswith("chr1:")
@@ -878,3 +878,71 @@ class TestChromNameCheck:
         cs = ConstructSegments(synthetic_data["gtf"], str(atlas), 200)
         with pytest.raises(ValueError, match="No chromosome name is shared"):
             cs.compute()
+
+
+class TestSegmentsWithoutPas:
+    def test_no_atlas_sites_on_gene_strand_gives_empty_table(self, tmp_path):
+        gtf = tmp_path / "g.gtf"
+        gtf.write_text("".join(
+            f"chr1\tt\t{f}\t1001\t5000\t.\t+\t.\t{a}\n"
+            for f, a in (
+                ("gene", 'gene_id "g";'),
+                ("transcript", 'gene_id "g"; transcript_id "t";'),
+                ("exon", 'gene_id "g"; transcript_id "t";'),
+            )
+        ))
+        bed = tmp_path / "atlas.bed.gz"
+        with gzip.open(bed, "wt") as fh:
+            fh.write("chr1\t2000\t2001\tminus_site\t5.0\t-\n")
+        assert ConstructSegments(str(gtf), str(bed), 0).run().empty
+
+
+class TestEdgePasPairing:
+    """A PAS on its segment's 5' edge has no upstream sub-segment; it is
+    left out without shifting the pairing of the other PAS."""
+
+    @pytest.mark.parametrize(
+        "strand, edge_pas, inner_pas",
+        [
+            ("+", (1000, 1001), (2000, 2001)),  # segment starts at 1000
+            ("-", (4999, 5000), (3000, 3001)),  # minus 5' edge is the end
+        ],
+    )
+    def test_edge_pas_dropped_inner_pas_paired(
+        self, tmp_path, strand, edge_pas, inner_pas
+    ):
+        gtf = tmp_path / "g.gtf"
+        gtf.write_text("".join(
+            f"chr1\tt\t{f}\t1001\t5000\t.\t{strand}\t.\t{a}\n"
+            for f, a in (
+                ("gene", 'gene_id "g";'),
+                ("transcript", 'gene_id "g"; transcript_id "t";'),
+                ("exon", 'gene_id "g"; transcript_id "t";'),
+            )
+        ))
+        bed = str(tmp_path / "atlas.bed")
+        _write_bed(bed, [
+            ["chr1", *edge_pas, "edge", 10.0, strand],
+            ["chr1", *inner_pas, "inner", 10.0, strand],
+        ])
+        df = ConstructSegments(str(gtf), bed, 0).run()
+        assert df["pas_id"].tolist() == ["inner", "."]
+        inner_row = df.iloc[0]
+        if strand == "+":  # upstream of the inner PAS = after the edge PAS
+            assert (inner_row["start"], inner_row["end"]) == (1001, 2000)
+        else:
+            assert (inner_row["start"], inner_row["end"]) == (3001, 4999)
+
+    def test_segment_with_only_edge_pas_is_omitted(self, tmp_path):
+        gtf = tmp_path / "g.gtf"
+        gtf.write_text("".join(
+            f"chr1\tt\t{f}\t1001\t5000\t.\t+\t.\t{a}\n"
+            for f, a in (
+                ("gene", 'gene_id "g";'),
+                ("transcript", 'gene_id "g"; transcript_id "t";'),
+                ("exon", 'gene_id "g"; transcript_id "t";'),
+            )
+        ))
+        bed = str(tmp_path / "atlas.bed")
+        _write_bed(bed, [["chr1", 1000, 1001, "edge", 10.0, "+"]])
+        assert ConstructSegments(str(gtf), bed, 0).run().empty

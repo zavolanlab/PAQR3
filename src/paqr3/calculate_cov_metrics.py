@@ -3,16 +3,13 @@
 import concurrent.futures
 import json
 import logging
+import multiprocessing
 import time
-import warnings
 from functools import partial
 
 import numpy as np
 import pandas as pd  # type: ignore
 import pyBigWig  # type: ignore
-
-warnings.filterwarnings("ignore", category=FutureWarning, module="pandas")
-
 
 logger = logging.getLogger(__name__)
 
@@ -616,6 +613,18 @@ def _read_coverage_batch(batch, bw_pos_path, bw_neg_path):
     return rows_out
 
 
+def _mp_context():
+    """Multiprocessing context for the F-statistic worker pool.
+
+    Returns:
+        A "forkserver" context on platforms that support it (Linux,
+        macOS), otherwise the platform default.
+    """
+    if "forkserver" in multiprocessing.get_all_start_methods():
+        return multiprocessing.get_context("forkserver")
+    return multiprocessing.get_context()  # pragma: no cover
+
+
 # Columns of the per-PAS usage table and the per-segment table returned by
 # CalculateCoverages.evaluate_pas_usage_models.
 USAGE_COLUMNS = [
@@ -797,8 +806,10 @@ class CalculateCoverages:
             cluster_distance=cluster_distance,
         )
         if n_procs > 1:
+            # Fork is unsafe once threads exist (BigWig reader pool, BLAS),
+            # so use the forkserver start method where available.
             with concurrent.futures.ProcessPoolExecutor(
-                max_workers=n_procs
+                max_workers=n_procs, mp_context=_mp_context()
             ) as executor:
                 results = list(executor.map(func, grouped))
         else:

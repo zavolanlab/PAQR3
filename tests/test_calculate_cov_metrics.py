@@ -272,7 +272,7 @@ class TestCalculateCoveragesRun:
         from paqr3.pipeline import _prepare_subsegments
 
         cs = ConstructSegments(test_gtf, test_atlas, 200)
-        return _prepare_subsegments(cs.run(merge_distance=5))
+        return _prepare_subsegments(cs.run())
 
     def test_run_returns_three_dataframes(
         self, subsegments_df, test_bw_pos, test_bw_neg
