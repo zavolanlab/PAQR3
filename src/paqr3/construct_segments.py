@@ -33,6 +33,31 @@ _TX_SKIP_COLS: frozenset[str] = _GENE_SKIP_COLS | {"gene_id"}
 _EXON_SKIP_COLS: frozenset[str] = _TX_SKIP_COLS | {"transcript_id"}
 
 
+def _examples(names: set[str], n: int = 3) -> str:
+    """Return up to n sorted names, comma-separated, for messages."""
+    return ", ".join(sorted(names)[:n])
+
+
+# Columns (and dtypes) of the segments TSV written by `paqr3 segment` and
+# read by `paqr3 quant`.  pas_start/pas_end are nullable integers: they
+# are empty on trailing (non-PAS) sub-segments.
+SEGMENTS_TSV_COLUMNS: list[str] = [
+    "chrom", "start", "end", "subsegment_id", "strand",
+    "overlapping_pas_id", "atlas_rpm", "pas_start", "pas_end",
+]
+SEGMENTS_TSV_DTYPES: dict[str, str] = {
+    "chrom": "str",
+    "start": "int64",
+    "end": "int64",
+    "subsegment_id": "str",
+    "strand": "str",
+    "overlapping_pas_id": "str",
+    "atlas_rpm": "float64",
+    "pas_start": "Int64",
+    "pas_end": "Int64",
+}
+
+
 class ConstructSegments:
     """Build genomic segments and sub-segments from a GTF annotation.
 
@@ -96,6 +121,29 @@ class ConstructSegments:
             (t.strand for t in gene.transcripts.values()),
             None,
         )
+
+    def _check_chrom_names(self) -> None:
+        """Fail if the annotation and the PAS atlas share no chromosome.
+
+        Mismatched naming (e.g. "chr1" vs "1") would otherwise silently
+        yield segments without any PAS and an empty segments table.
+
+        Raises:
+            ValueError: If no chromosome occurs in both inputs.
+        """
+        assert self.pas_df is not None
+        gtf_chroms = {
+            c for g in self.genes.values()
+            if (c := self._gene_chrom(g)) is not None
+        }
+        atlas_chroms = set(self.pas_df["chrom"])
+        if gtf_chroms and atlas_chroms and not gtf_chroms & atlas_chroms:
+            raise ValueError(
+                "No chromosome name is shared between the annotation "
+                f"(e.g. {_examples(gtf_chroms)}) and the PAS atlas "
+                f"(e.g. {_examples(atlas_chroms)}). Check the naming "
+                "convention (e.g. 'chr1' vs '1')."
+            )
 
     # ------------------------------------------------------------------
     # Pipeline steps
@@ -842,18 +890,25 @@ class ConstructSegments:
         self,
         out_tsv: str | None = None,
         out_debug_prefix: str | None = None,
-    ) -> None:
-        """Write the segments TSV and optionally debug BED files.
+    ) -> pd.DataFrame:
+        """Build the segments table; optionally write it and debug BEDs.
 
         One row per sub-segment in segments with at least one PAS;
-        segments without PAS overlap are omitted. If out_debug_prefix
-        is given, four headerless BED files are written for genes,
-        segments, subsegments, and PAS sites.
+        segments without PAS overlap are omitted. The returned table is
+        exactly what is written to out_tsv, so `paqr3 full` (which uses
+        it in memory) and `paqr3 quant` (which reads the TSV back) see
+        identical input. If out_debug_prefix is given, four headerless
+        BED files are written for genes, segments, subsegments, and PAS
+        sites.
 
         Args:
             out_tsv: Output path for the TSV; pass None to skip.
             out_debug_prefix: Path prefix for debug BEDs (no extension;
                 category suffix appended automatically).
+
+        Returns:
+            DataFrame with columns SEGMENTS_TSV_COLUMNS; pas_start and
+            pas_end are nullable integers (missing on trailing rows).
         """
         assert self.pas_df is not None, (
             "process_pas_atlas() must be called before "
@@ -981,14 +1036,8 @@ class ConstructSegments:
                                     "strand": pstr,
                                 })
 
-        tsv_df = pd.DataFrame(
-            tsv_rows,
-            columns=[
-                "chrom", "start", "end", "subsegment_id",
-                "strand", "overlapping_pas_id", "atlas_rpm",
-                "pas_start", "pas_end",
-            ],
-        )
+        tsv_df = pd.DataFrame(tsv_rows, columns=SEGMENTS_TSV_COLUMNS)
+        tsv_df = tsv_df.astype(SEGMENTS_TSV_DTYPES)
         if out_tsv is not None:
             tsv_df.to_csv(out_tsv, sep="\t", index=False)
             logger.info(
@@ -1016,6 +1065,8 @@ class ConstructSegments:
                 path = f"{out_debug_prefix}_{suffix}.bed"
                 sub_df.to_csv(path, sep="\t", index=False, header=False)
                 logger.info("Debug BED written to %s", path)
+
+        return tsv_df
 
     def write_segments_pas_to_bed(
         self,
@@ -1135,65 +1186,10 @@ class ConstructSegments:
         )
         self.gene_mapping = gene_mapping
 
-    def create_subsegments_dataframe(self) -> pd.DataFrame:
-        """Build a flat DataFrame of all sub-segments.
-
-        Collects non-zero-length sub-segments with human-readable IDs.
-        pas_id is the rep_cs string for PAS-terminating sub-segments,
-        or "." for trailing ones.
-
-        Returns:
-            DataFrame with columns gene_id, segment_id, subsegment_id,
-            chrom, start, end, strand, pas_id.
-        """
-        assert self.pas_df is not None, (
-            "process_pas_atlas() must be called before "
-            "create_subsegments_dataframe()"
-        )
-        id_to_rep: dict[int, str] = {
-            int(row.pas_id): row.rep_cs
-            for row in self.pas_df.itertuples(index=False)
-        }
-        seg_id_map = self._assign_segment_ids()
-
-        rows: list[dict] = []
-        for gene in self.genes.values():
-            for segment in gene.segments:
-                if not segment.subsegments:
-                    continue
-                seg_num = segment.attributes["segment_number"]
-                seg_id = seg_id_map.get(
-                    (gene.gene_id, seg_num),
-                    f"{gene.gene_id}:E001",
-                )
-                for sub in segment.subsegments:
-                    if sub.end - sub.start <= 0:
-                        continue
-                    sub_num = sub.attributes["subsegment_number"]
-                    raw_pid = sub.attributes.get("pas_id")
-                    if raw_pid is not None and raw_pid != ".":
-                        pas_id = id_to_rep.get(int(raw_pid), ".")
-                    else:
-                        pas_id = "."
-                    rows.append(
-                        {
-                            "gene_id": gene.gene_id,
-                            "segment_id": seg_id,
-                            "subsegment_id": f"{seg_id}:{sub_num:03d}",
-                            "chrom": sub.chrom,
-                            "start": sub.start,
-                            "end": sub.end,
-                            "strand": sub.strand,
-                            "pas_id": pas_id,
-                        }
-                    )
-        return pd.DataFrame(rows)
-
     def compute(self, merge_distance: int = 5) -> None:
         """Run all in-memory segmentation steps without writing files.
 
-        Call this before create_segments_tsv or
-        create_subsegments_dataframe.
+        Call this before create_segments_tsv.
 
         Args:
             merge_distance: Max gap in bp for merging adjacent PAS
@@ -1221,6 +1217,7 @@ class ConstructSegments:
             "Processing PAS atlas and building merged PAS interval tree..."
         )
         pas_trees = self.process_pas_atlas(merge_distance)
+        self._check_chrom_names()
 
         logger.info(
             "Identifying PAS in segments and constructing subsegments..."
@@ -1232,16 +1229,21 @@ class ConstructSegments:
         out_tsv: str | None = None,
         merge_distance: int = 5,
         out_debug_prefix: str | None = None,
-    ) -> None:
-        """Run the full segmentation pipeline and write output files.
+    ) -> pd.DataFrame:
+        """Run the full segmentation pipeline.
 
-        Calls compute(), then writes the segments TSV if out_tsv is
-        given and debug BEDs if out_debug_prefix is given.
+        Calls compute(), then builds the segments table, writing it to
+        out_tsv if given and debug BEDs if out_debug_prefix is given.
 
         Args:
             out_tsv: Output path for the segments TSV; None to skip.
             merge_distance: Max gap in bp for merging adjacent PAS.
             out_debug_prefix: Path prefix for debug BED files.
+
+        Returns:
+            The segments table (see create_segments_tsv).
         """
         self.compute(merge_distance)
-        self.create_segments_tsv(out_tsv, out_debug_prefix=out_debug_prefix)
+        return self.create_segments_tsv(
+            out_tsv, out_debug_prefix=out_debug_prefix
+        )

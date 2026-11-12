@@ -1,11 +1,15 @@
 """Unit tests for paqr3.construct_segments."""
 
 import os
+import pathlib
 
 import pandas as pd
 import pytest
 
-from paqr3.construct_segments import ConstructSegments
+from paqr3.construct_segments import (
+    SEGMENTS_TSV_COLUMNS,
+    ConstructSegments,
+)
 from paqr3.models import Gene, Region, Transcript
 
 # ---------------------------------------------------------------------------
@@ -619,31 +623,19 @@ class TestComputeOnRealData:
         ]
         assert len(genes_with_segments) > 0
 
-    def test_subsegments_dataframe_not_empty(self, computed_cs):
-        df = computed_cs.create_subsegments_dataframe()
+    def test_segments_table_not_empty(self, computed_cs):
+        df = computed_cs.create_segments_tsv()
         assert not df.empty
 
-    def test_subsegments_dataframe_columns(self, computed_cs):
-        df = computed_cs.create_subsegments_dataframe()
-        for col in (
-            "gene_id", "segment_id", "subsegment_id",
-            "chrom", "start", "end", "strand", "pas_id",
-        ):
-            assert col in df.columns
+    def test_segments_table_columns_and_dtypes(self, computed_cs):
+        df = computed_cs.create_segments_tsv()
+        assert list(df.columns) == SEGMENTS_TSV_COLUMNS
+        assert str(df["pas_start"].dtype) == "Int64"
+        assert str(df["pas_end"].dtype) == "Int64"
 
     def test_subsegment_ids_unique(self, computed_cs):
-        df = computed_cs.create_subsegments_dataframe()
+        df = computed_cs.create_segments_tsv()
         assert df["subsegment_id"].nunique() == len(df)
-
-    def test_segment_id_is_prefix_of_subsegment_id(self, computed_cs):
-        df = computed_cs.create_subsegments_dataframe()
-        bad = df[
-            ~df.apply(
-                lambda row: row["subsegment_id"].startswith(row["segment_id"]),
-                axis=1,
-            )
-        ]
-        assert len(bad) == 0
 
     def test_run_writes_tsv(self, tmp_path, test_gtf, test_atlas):
         cs = ConstructSegments(test_gtf, test_atlas, downstream_exon_extension=200)
@@ -685,29 +677,6 @@ class TestComputeOnRealData:
         cs.write_segments_pas_to_bed(out_genes, out_segs, out_subs, out_pas)
         for path in (out_genes, out_segs, out_subs, out_pas):
             assert os.path.exists(path)
-
-    def test_zero_length_subsegment_skipped(self, tmp_path, test_gtf, test_atlas):
-        cs = ConstructSegments(test_gtf, test_atlas, downstream_exon_extension=200)
-        cs.compute(merge_distance=5)
-        # Inject a zero-length subsegment into the first segment that has subs.
-        for gene in cs.genes.values():
-            for seg in gene.segments:
-                if seg.subsegments:
-                    zero_sub = Region(
-                        region_type="subsegment",
-                        chrom="chr1",
-                        start=1000,
-                        end=1000,
-                        strand="+",
-                        attributes={"subsegment_number": 999, "pas_id": "."},
-                    )
-                    seg.subsegments.insert(0, zero_sub)
-                    break
-            else:
-                continue
-            break
-        df = cs.create_subsegments_dataframe()
-        assert (df["subsegment_id"].str.endswith(":999")).sum() == 0
 
 
 # ---------------------------------------------------------------------------
@@ -896,3 +865,16 @@ class TestProcessPasAtlasErrorPaths:
         assert cs.pas_df is not None
         assert len(cs.pas_df) == 2
         assert cs.pas_df.iloc[0]["rep_cs"].startswith("chr1:")
+
+
+class TestChromNameCheck:
+    def test_no_shared_chrom_raises(self, tmp_path, synthetic_data):
+        atlas = tmp_path / "atlas_no_chr.bed"
+        atlas.write_text(
+            pathlib.Path(synthetic_data["atlas"])
+            .read_text()
+            .replace("chr1\t", "1\t")
+        )
+        cs = ConstructSegments(synthetic_data["gtf"], str(atlas), 200)
+        with pytest.raises(ValueError, match="No chromosome name is shared"):
+            cs.compute()

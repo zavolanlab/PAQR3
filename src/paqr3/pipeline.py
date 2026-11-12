@@ -12,7 +12,11 @@ import pyBigWig  # type: ignore
 from paqr3.calculate_cov_metrics import CalculateCoverages
 from paqr3.calculate_gene_level_usages import CalculateGeneLevelUsage
 from paqr3.calculate_posterior_usage import CalculatePosteriorUsage
-from paqr3.construct_segments import ConstructSegments
+from paqr3.construct_segments import (
+    SEGMENTS_TSV_COLUMNS,
+    SEGMENTS_TSV_DTYPES,
+    ConstructSegments,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -206,6 +210,49 @@ def _diagnose_bigwig_overlap(
         prev_end = e
 
 
+def read_segments_tsv(path: str) -> pd.DataFrame:
+    """Read a segments TSV written by `paqr3 segment`.
+
+    Args:
+        path: Path to the segments TSV.
+
+    Returns:
+        DataFrame with columns SEGMENTS_TSV_COLUMNS and the same dtypes
+        as the in-memory table built by ConstructSegments.
+
+    Raises:
+        ValueError: If required columns are missing (e.g. a TSV written
+            by an older PAQR3 version).
+    """
+    df = pd.read_csv(path, sep="\t", dtype=SEGMENTS_TSV_DTYPES)
+    missing = [c for c in SEGMENTS_TSV_COLUMNS if c not in df.columns]
+    if missing:
+        raise ValueError(
+            f"Segments TSV {path} lacks column(s) {', '.join(missing)}; "
+            "re-create it with `paqr3 segment`."
+        )
+    return df[SEGMENTS_TSV_COLUMNS]
+
+
+def _prepare_subsegments(seg_df: pd.DataFrame) -> pd.DataFrame:
+    """Derive the sub-segment table used for quantification.
+
+    Adds segment_id and gene_id, parsed from subsegment_id
+    ({gene_id}:{TypeNNN}:{sub:03d}), and renames overlapping_pas_id to
+    pas_id.
+
+    Args:
+        seg_df: Segments table (columns SEGMENTS_TSV_COLUMNS).
+
+    Returns:
+        A new DataFrame with the extra columns.
+    """
+    df = seg_df.rename(columns={"overlapping_pas_id": "pas_id"})
+    df["segment_id"] = df["subsegment_id"].str.rsplit(":", n=1).str[0]
+    df["gene_id"] = df["subsegment_id"].str.rsplit(":", n=2).str[0]
+    return df
+
+
 class PAQR3:
     """Orchestrate the PAQR3 segmentation and quantification pipeline."""
 
@@ -259,7 +306,7 @@ class PAQR3:
         raw_cov_df: pd.DataFrame,
         posterior_df: pd.DataFrame,
         subsegments_df: pd.DataFrame,
-        pas_coords: pd.DataFrame | None = None,
+        pas_coords: pd.DataFrame,
     ) -> None:
         """Write BigWig files for all requested emit modes.
 
@@ -270,7 +317,7 @@ class PAQR3:
             raw_cov_df: Raw per-subsegment coverage metrics.
             posterior_df: Per-PAS posterior usage DataFrame.
             subsegments_df: Sub-segment coordinate table.
-            pas_coords: PAS cluster coordinates (pas_id, chrom, start,
+            pas_coords: PAS coordinates (pas_id, chrom, strand, start,
                 end) for PAS coord-type modes.
         """
         bw_modes = effective_emit & _EMIT_BW_MODES
@@ -287,7 +334,7 @@ class PAQR3:
         for mode in bw_modes:
             for source_key, col, coord_type, suffix in _EMIT_BW_SPEC[mode]:
                 source_df = raw_cov_df if source_key == "raw" else posterior_df
-                if coord_type == "pas" and pas_coords is not None:
+                if coord_type == "pas":
                     df_with_coords = source_df.merge(
                         pas_coords[["pas_id", "chrom", "strand", "start", "end"]],
                         on="pas_id",
@@ -341,6 +388,21 @@ class PAQR3:
         logger.info("Segmentation complete. Output: %s", segments_tsv)
         return segments_tsv
 
+    def _resolve_sample_name(self, sample_name: str | None) -> str:
+        """Return sample_name, or the shared stem of the two BigWigs.
+
+        Raises:
+            ValueError: If no sample_name is given and the positive and
+                negative BigWig filename stems differ.
+        """
+        if sample_name is not None:
+            return sample_name
+        pos_stem = self._sample_name()
+        neg_stem = os.path.basename(self.coverage_bw_neg).split(".")[0]
+        if pos_stem != neg_stem:
+            raise ValueError("Coverage files must share the same sample name.")
+        return pos_stem
+
     def run_quant(
         self,
         segments_tsv: str,
@@ -355,38 +417,66 @@ class PAQR3:
             sample_name: Override the sample name from the BigWig
                 filename.
         """
-        if sample_name is not None:
-            sname = sample_name
-        else:
-            pos_stem = self._sample_name()
-            neg_stem = os.path.basename(self.coverage_bw_neg).split(".")[0]
-            if pos_stem != neg_stem:
-                raise ValueError(
-                    "Coverage files must share the same sample name."
-                )
-            sname = pos_stem
+        sname = self._resolve_sample_name(sample_name)
         results_dir = output_dir or self._make_results_dir(sname)
         os.makedirs(results_dir, exist_ok=True)
+        self._quantify(read_segments_tsv(segments_tsv), sname, results_dir)
+        logger.info("Quantification complete.")
 
+    def run_full(self, sample_name: str | None = None) -> None:
+        """Run segmentation and quantification end-to-end.
+
+        The segments table is passed to quantification in memory rather
+        than round-tripped through a TSV; it is the same table that
+        `paqr3 segment` writes, so results match `segment` + `quant`.
+
+        Args:
+            sample_name: Override the sample name from the BigWig
+                filename.
+        """
+        sname = self._resolve_sample_name(sample_name)
+        results_dir = self._make_results_dir(sname)
+        debug_prefix = (
+            os.path.join(results_dir, f"{sname}_debug")
+            if "debug" in _resolve_emit(self.emit)
+            else None
+        )
+        cs = ConstructSegments(
+            self.annotation_file,
+            self.pas_atlas_file,
+            self.downstream_exon_extension,
+        )
+        seg_df = cs.run(
+            merge_distance=self.merge_distance,
+            out_debug_prefix=debug_prefix,
+        )
+        self._quantify(seg_df, sname, results_dir)
+        logger.info("PAQR3 pipeline completed.")
+
+    def _quantify(
+        self,
+        seg_df: pd.DataFrame,
+        sname: str,
+        results_dir: str,
+    ) -> None:
+        """Quantify PAS usage for a segments table and write all outputs.
+
+        Shared by run_quant and run_full.
+
+        Args:
+            seg_df: Segments table (columns SEGMENTS_TSV_COLUMNS).
+            sname: Sample name prefix for output files.
+            results_dir: Directory for this sample's outputs.
+        """
         effective_emit = _resolve_emit(self.emit)
         ext = ".tsv.gz" if self.gzip else ".tsv"
-
         debug_json = (
             os.path.join(results_dir, f"{sname}_debug.json")
             if "debug_json" in effective_emit
             else None
         )
 
-        # Load segments TSV; derive segment_id and gene_id from
-        # subsegment_id ({gene_id}:{TypeNNN}:{sub:03d}).
-        seg_df = pd.read_csv(segments_tsv, sep="\t")
-        seg_df["segment_id"] = (
-            seg_df["subsegment_id"].str.rsplit(":", n=1).str[0]
-        )
-        seg_df["gene_id"] = seg_df["subsegment_id"].str.split(":").str[0]
-        subsegments_df = seg_df.rename(
-            columns={"overlapping_pas_id": "pas_id"}
-        )
+        subsegments_df = _prepare_subsegments(seg_df)
 
         cc = CalculateCoverages(
             self.coverage_bw_pos,
@@ -403,12 +493,9 @@ class PAQR3:
             cluster_distance=self.pas_cluster_distance,
         )
 
-        # Map atlas_rpm via subsegment_id.
-        atlas_map = (
-            seg_df[["subsegment_id", "atlas_rpm"]]
-            .drop_duplicates("subsegment_id")
-            .set_index("subsegment_id")["atlas_rpm"]
-        )
+        atlas_map = subsegments_df.drop_duplicates("subsegment_id").set_index(
+            "subsegment_id"
+        )["atlas_rpm"]
         usage_df["atlas_rpm"] = (
             usage_df["subsegment_id"].map(atlas_map).fillna(0.0)
         )
@@ -445,8 +532,10 @@ class PAQR3:
 
         cpu = CalculatePosteriorUsage(weight=self.posterior_usage_weight)
         posterior_df = cpu.compute(usage_df)
+        gene_usage_df = CalculateGeneLevelUsage(posterior_df).compute()
 
-        # Segment coordinates (min start / max end over subsegments).
+        # _segment_results.tsv (coordinates: min start / max end over
+        # the segment's subsegments).
         seg_coords = (
             subsegments_df.groupby("segment_id", sort=False)
             .agg(
@@ -457,10 +546,6 @@ class PAQR3:
             )
             .reset_index()
         )
-
-        gene_usage_df = CalculateGeneLevelUsage(posterior_df).compute()
-
-        # _segment_results.tsv
         segment_results = seg_coords.merge(
             seg_stats, on="segment_id", how="inner"
         )[
@@ -475,9 +560,7 @@ class PAQR3:
                 "p_value",
                 "rna_monotone",
             ]
-        ].rename(
-            columns={"chrom": "chr"}
-        )
+        ].rename(columns={"chrom": "chr"})
         _write_tsv(
             segment_results,
             os.path.join(results_dir, f"{sname}_segment_results{ext}"),
@@ -507,11 +590,7 @@ class PAQR3:
             )
             .merge(
                 posterior_df[
-                    [
-                        "subsegment_id",
-                        "observed_rpm",
-                        "posterior_rpm",
-                    ]
+                    ["subsegment_id", "observed_rpm", "posterior_rpm"]
                 ].drop_duplicates("subsegment_id"),
                 on="subsegment_id",
                 how="left",
@@ -538,306 +617,14 @@ class PAQR3:
             compress=self.gzip,
         )
 
-        # PAS cluster coordinates (with strand) from segments TSV.
-        if "pas_start" in seg_df.columns:
-            pas_coords: pd.DataFrame | None = (
-                seg_df[
-                    [
-                        "chrom",
-                        "strand",
-                        "overlapping_pas_id",
-                        "pas_start",
-                        "pas_end",
-                    ]
-                ]
-                .query("overlapping_pas_id != '.'")
-                .drop_duplicates("overlapping_pas_id")
-                .rename(
-                    columns={
-                        "overlapping_pas_id": "pas_id",
-                        "pas_start": "start",
-                        "pas_end": "end",
-                    }
-                )
-            )
-        else:
-            pas_coords = None
-
-        # _pas_results.tsv
-        pas_usage = posterior_df[
-            [
-                "pas_id",
-                "subsegment_id",
-                "rna_usage",
-                "atlas_rel_usage",
-                "posterior_rel_usage",
-            ]
-        ].rename(
-            columns={
-                "rna_usage": "observed_usage",
-                "atlas_rel_usage": "atlas_usage",
-                "posterior_rel_usage": "posterior_usage",
-            }
-        )
-        if pas_coords is not None:
-            pas_results = (
-                pas_usage.merge(
-                    pas_coords[["pas_id", "chrom", "start", "end", "strand"]],
-                    on="pas_id",
-                    how="left",
-                )
-                .merge(gene_usage_df, on="subsegment_id", how="left")[
-                    [
-                        "chrom",
-                        "start",
-                        "end",
-                        "strand",
-                        "pas_id",
-                        "subsegment_id",
-                        "atlas_usage",
-                        "observed_usage",
-                        "posterior_usage",
-                        "gene_level_usage",
-                    ]
-                ]
-                .rename(columns={"chrom": "chr"})
-            )
-        else:
-            pas_results = pas_usage.merge(
-                gene_usage_df, on="subsegment_id", how="left"
-            )[
-                [
-                    "pas_id",
-                    "subsegment_id",
-                    "atlas_usage",
-                    "observed_usage",
-                    "posterior_usage",
-                    "gene_level_usage",
-                ]
-            ]
-        _write_tsv(
-            pas_results,
-            os.path.join(results_dir, f"{sname}_pas_results{ext}"),
-            n_threads=self.n_threads,
-            compress=self.gzip,
-        )
-
-        self._emit_bigwigs(
-            effective_emit,
-            results_dir,
-            sname,
-            raw_cov_df,
-            posterior_df,
-            subsegments_df,
-            pas_coords=pas_coords,
-        )
-
-        logger.info("Quantification complete.")
-
-    def run_full(self, sample_name: str | None = None) -> None:
-        """Run segmentation and quantification end-to-end.
-
-        Args:
-            sample_name: Override the sample name from the BigWig
-                filename.
-        """
-        if sample_name is not None:
-            sname = sample_name
-        else:
-            sname = self._sample_name()
-            neg_stem = os.path.basename(self.coverage_bw_neg).split(".")[0]
-            if sname != neg_stem:
-                raise ValueError(
-                    "Coverage files must share the same sample name."
-                )
-        results_dir = self._make_results_dir(sname)
-
-        effective_emit = _resolve_emit(self.emit)
-        ext = ".tsv.gz" if self.gzip else ".tsv"
-
-        debug_prefix = (
-            os.path.join(results_dir, f"{sname}_debug")
-            if "debug" in effective_emit
-            else None
-        )
-
-        # Stage 1: segmentation (TSV skipped; in-memory DataFrame used).
-        cs = ConstructSegments(
-            self.annotation_file,
-            self.pas_atlas_file,
-            self.downstream_exon_extension,
-        )
-        cs.run(
-            merge_distance=self.merge_distance,
-            out_debug_prefix=debug_prefix,
-        )
-        assert cs.pas_df is not None, "ConstructSegments.run() must set pas_df"
-
-        # Stage 2: in-memory DataFrame (avoids re-reading the TSV).
-        subsegments_df = cs.create_subsegments_dataframe()
-
-        debug_json = (
-            os.path.join(results_dir, f"{sname}_debug.json")
-            if "debug_json" in effective_emit
-            else None
-        )
-
-        cc = CalculateCoverages(
-            self.coverage_bw_pos,
-            self.coverage_bw_neg,
-            f_stat_threshold=self.f_stat_threshold,
-        )
-        raw_cov_df, usage_df = cc.run(
-            subsegments_df,
-            output_debug_json=debug_json,
-            n_threads=self.n_threads,
-            max_pas_count=self.max_pas_count,
-            f_stat_threshold=self.f_stat_threshold,
-            debug=logger.isEnabledFor(logging.DEBUG),
-            cluster_distance=self.pas_cluster_distance,
-        )
-
-        # Map atlas_rpm from in-memory pas_df (rep_cs → atlas_rpm).
-        atlas_map = (
-            cs.pas_df[["rep_cs", "atlas_rpm"]]
-            .drop_duplicates("rep_cs")
-            .set_index("rep_cs")["atlas_rpm"]
-        )
-        usage_df["atlas_rpm"] = usage_df["pas_id"].map(atlas_map).fillna(0.0)
-        subsegments_df["atlas_rpm"] = (
-            subsegments_df["pas_id"].map(atlas_map).fillna(0.0)
-        )
-
-        # Snapshot seg_stats (including rna_monotone) from the full
-        # F-stat-passing set before filtering, so _segment_results.tsv
-        # covers all passing segments with a 0/1 monotone flag.
-        seg_stats = (
-            usage_df[
-                [
-                    "segment_id",
-                    "rna_sum_drop_cov",
-                    "f_stat",
-                    "p_value",
-                    "rna_monotone",
-                ]
-            ]
-            .drop_duplicates("segment_id")
-            .reset_index(drop=True)
-        )
-
-        # Keep only monotone segments for all downstream usage / PAS outputs.
-        n_before = usage_df["segment_id"].nunique()
-        usage_df = usage_df[usage_df["rna_monotone"] == 1].reset_index(
-            drop=True
-        )
-        n_after = usage_df["segment_id"].nunique()
-        if n_before > n_after:
-            logger.info(
-                "Monotonicity filter: kept %d / %d segments "
-                "(dropped %d non-monotone).",
-                n_after, n_before, n_before - n_after,
-            )
-
-        cpu = CalculatePosteriorUsage(weight=self.posterior_usage_weight)
-        posterior_df = cpu.compute(usage_df)
-
-        gene_usage_df = CalculateGeneLevelUsage(posterior_df).compute()
-
-        # Segment coordinates (min start / max end over subsegments).
-        seg_coords = (
-            subsegments_df.groupby("segment_id", sort=False)
-            .agg(
-                chrom=("chrom", "first"),
-                strand=("strand", "first"),
-                start=("start", "min"),
-                end=("end", "max"),
-            )
-            .reset_index()
-        )
-
-        # _segment_results.tsv
-        segment_results = seg_coords.merge(
-            seg_stats, on="segment_id", how="inner"
-        )[
-            [
-                "chrom",
-                "start",
-                "end",
-                "strand",
-                "segment_id",
-                "rna_sum_drop_cov",
-                "f_stat",
-                "p_value",
-                "rna_monotone",
-            ]
-        ].rename(
-            columns={"chrom": "chr"}
-        )
-        _write_tsv(
-            segment_results,
-            os.path.join(results_dir, f"{sname}_segment_results{ext}"),
-            n_threads=self.n_threads,
-            compress=self.gzip,
-        )
-
-        # _subsegment_results.tsv
-        subseg_results = (
-            subsegments_df[
-                [
-                    "chrom",
-                    "start",
-                    "end",
-                    "strand",
-                    "subsegment_id",
-                    "pas_id",
-                    "atlas_rpm",
-                ]
-            ]
-            .merge(
-                raw_cov_df[["subsegment_id", "mean_cov"]].drop_duplicates(
-                    "subsegment_id"
-                ),
-                on="subsegment_id",
-                how="left",
-            )
-            .merge(
-                posterior_df[
-                    [
-                        "subsegment_id",
-                        "observed_rpm",
-                        "posterior_rpm",
-                    ]
-                ].drop_duplicates("subsegment_id"),
-                on="subsegment_id",
-                how="left",
-            )[
-                [
-                    "chrom",
-                    "start",
-                    "end",
-                    "strand",
-                    "subsegment_id",
-                    "pas_id",
-                    "mean_cov",
-                    "atlas_rpm",
-                    "observed_rpm",
-                    "posterior_rpm",
-                ]
-            ]
-            .rename(columns={"chrom": "chr"})
-        )
-        _write_tsv(
-            subseg_results,
-            os.path.join(results_dir, f"{sname}_subsegment_results{ext}"),
-            n_threads=self.n_threads,
-            compress=self.gzip,
-        )
-
-        # PAS cluster coordinates (with strand) from in-memory pas_df.
+        # PAS coordinates (atlas site/cluster extent), one row per PAS.
         pas_coords = (
-            cs.pas_df[["rep_cs", "chrom", "strand", "start", "end"]]
-            .rename(columns={"rep_cs": "pas_id"})
+            subsegments_df.loc[
+                subsegments_df["pas_id"] != ".",
+                ["pas_id", "chrom", "strand", "pas_start", "pas_end"],
+            ]
             .drop_duplicates("pas_id")
+            .rename(columns={"pas_start": "start", "pas_end": "end"})
         )
 
         # _pas_results.tsv
@@ -857,11 +644,7 @@ class PAQR3:
             }
         )
         pas_results = (
-            pas_usage.merge(
-                pas_coords[["pas_id", "chrom", "start", "end", "strand"]],
-                on="pas_id",
-                how="left",
-            )
+            pas_usage.merge(pas_coords, on="pas_id", how="left")
             .merge(gene_usage_df, on="subsegment_id", how="left")[
                 [
                     "chrom",
@@ -894,5 +677,3 @@ class PAQR3:
             subsegments_df,
             pas_coords=pas_coords,
         )
-
-        logger.info("PAQR3 pipeline completed.")

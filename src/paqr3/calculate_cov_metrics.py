@@ -655,6 +655,53 @@ class CalculateCoverages:
         self.coverage_bw_neg = coverage_bw_neg
         self.f_stat_threshold = f_stat_threshold
 
+    def check_bigwig_chroms(self, subsegments_df):
+        """Check that segment chromosomes exist in the strand's BigWig.
+
+        Coverage on a chromosome missing from the BigWig is read as 0,
+        which would silently zero out every PAS on it, so mismatches are
+        reported: a warning if some chromosomes are missing, an error if
+        none of them is present (e.g. "chr1" vs "1" naming).
+
+        Args:
+            subsegments_df: DataFrame with chrom and strand columns.
+
+        Raises:
+            ValueError: If no chromosome of a strand's segments occurs
+                in that strand's BigWig.
+        """
+        for strand, path in (
+            ("+", self.coverage_bw_pos),
+            ("-", self.coverage_bw_neg),
+        ):
+            needed = set(
+                subsegments_df.loc[
+                    subsegments_df["strand"] == strand, "chrom"
+                ].astype(str)
+            )
+            if not needed:
+                continue
+            bw = pyBigWig.open(path)
+            bw_chroms = set(bw.chroms() or {})
+            bw.close()
+            missing = needed - bw_chroms
+            if missing == needed:
+                raise ValueError(
+                    f"None of the {len(needed)} chromosome(s) with "
+                    f"'{strand}'-strand segments (e.g. "
+                    f"{', '.join(sorted(needed)[:3])}) occurs in {path} "
+                    f"(e.g. {', '.join(sorted(bw_chroms)[:3])}). Check "
+                    "the naming convention (e.g. 'chr1' vs '1')."
+                )
+            if missing:
+                logger.warning(
+                    "%d of %d chromosome(s) with '%s'-strand segments are "
+                    "absent from %s (e.g. %s); coverage there is read as "
+                    "0.",
+                    len(missing), len(needed), strand, path,
+                    ", ".join(sorted(missing)[:3]),
+                )
+
     def calculate_coverage_metrics(self, subsegments_df, n_threads=1):
         """Read BigWig coverage for every sub-segment.
 
@@ -671,6 +718,7 @@ class CalculateCoverages:
             segment_id, subsegment_id, pas_id, mean_cov,
             sum_squared_values, coverage.
         """
+        self.check_bigwig_chroms(subsegments_df)
         rows = list(subsegments_df.itertuples(index=False))
 
         if n_threads <= 1:

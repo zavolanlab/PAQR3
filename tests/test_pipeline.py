@@ -1,4 +1,4 @@
-"""Unit tests for paqr3.paqr3 (PAQR3 class and helpers)."""
+"""Unit tests for paqr3.pipeline (PAQR3 class and helpers)."""
 
 import gzip
 import os
@@ -8,7 +8,7 @@ import pandas as pd
 import pyBigWig
 import pytest
 
-from paqr3.paqr3 import (
+from paqr3.pipeline import (
     PAQR3,
     _diagnose_bigwig_overlap,
     _load_chrom_sizes,
@@ -443,7 +443,7 @@ class TestWriteTsvGzipFallback:
     def test_fallback_to_stdlib_gzip(self, tmp_path):
         df = pd.DataFrame({"x": [1], "y": ["a"]})
         path = str(tmp_path / "out.tsv.gz")
-        with patch("paqr3.paqr3.shutil.which", return_value=None):
+        with patch("paqr3.pipeline.shutil.which", return_value=None):
             _write_tsv(df, path, compress=True)
         with gzip.open(path, "rt") as fh:
             header = fh.readline().strip()
@@ -491,7 +491,7 @@ class TestWriteBigwig:
             "val": [1.0, 2.0],
         })
         path = str(tmp_path / "overlap.bw")
-        with caplog.at_level(logging.ERROR, logger="paqr3.paqr3"):
+        with caplog.at_level(logging.ERROR, logger="paqr3.pipeline"):
             with pytest.raises(RuntimeError):
                 _write_bigwig(df, "val", {"chr1": 1000}, path)
         assert any("overlaps previous entry" in r.message for r in caplog.records)
@@ -500,7 +500,7 @@ class TestWriteBigwig:
 class TestDiagnoseBigwigOverlap:
     def test_overlap_logged(self, caplog):
         import logging
-        with caplog.at_level(logging.ERROR, logger="paqr3.paqr3"):
+        with caplog.at_level(logging.ERROR, logger="paqr3.pipeline"):
             _diagnose_bigwig_overlap(
                 "chr1",
                 starts=[100, 150],
@@ -513,7 +513,7 @@ class TestDiagnoseBigwigOverlap:
 
     def test_zero_length_logged(self, caplog):
         import logging
-        with caplog.at_level(logging.ERROR, logger="paqr3.paqr3"):
+        with caplog.at_level(logging.ERROR, logger="paqr3.pipeline"):
             _diagnose_bigwig_overlap(
                 "chr1",
                 starts=[100],
@@ -526,7 +526,7 @@ class TestDiagnoseBigwigOverlap:
 
     def test_exceeds_chrom_size_logged(self, caplog):
         import logging
-        with caplog.at_level(logging.ERROR, logger="paqr3.paqr3"):
+        with caplog.at_level(logging.ERROR, logger="paqr3.pipeline"):
             _diagnose_bigwig_overlap(
                 "chr1",
                 starts=[900],
@@ -544,7 +544,7 @@ class TestDiagnoseBigwigOverlap:
         starts = [0] * 10
         ends = [100] * 10
         values = [float(i) for i in range(10)]
-        with caplog.at_level(logging.ERROR, logger="paqr3.paqr3"):
+        with caplog.at_level(logging.ERROR, logger="paqr3.pipeline"):
             _diagnose_bigwig_overlap(
                 "chr1", starts, ends, values, {"chr1": 1000}, "test.bw"
             )
@@ -553,7 +553,7 @@ class TestDiagnoseBigwigOverlap:
     def test_no_chrom_size_skips_boundary_check(self, caplog):
         """When chrom is not in chrom_sizes, no boundary violation is logged."""
         import logging
-        with caplog.at_level(logging.ERROR, logger="paqr3.paqr3"):
+        with caplog.at_level(logging.ERROR, logger="paqr3.pipeline"):
             _diagnose_bigwig_overlap(
                 "chrX",
                 starts=[100],
@@ -604,7 +604,7 @@ class TestRunQuantExtra:
         paqr3.run_quant(segments_tsv)  # no sample_name
         assert (tmp_path / "test_data_results").exists()
 
-    def test_run_quant_without_pas_coords(
+    def test_run_quant_old_segments_tsv_raises(
         self, tmp_path, segments_tsv, test_bw_pos, test_bw_neg
     ):
         seg_df = pd.read_csv(segments_tsv, sep="\t")
@@ -624,9 +624,8 @@ class TestRunQuantExtra:
             max_pas_count=10,
             use_gzip=False,
         )
-        paqr3.run_quant(no_coords, sample_name="noseg_sample")
-        results_dir = tmp_path / "noseg_sample_results"
-        assert (results_dir / "noseg_sample_pas_results.tsv").exists()
+        with pytest.raises(ValueError, match="pas_start, pas_end"):
+            paqr3.run_quant(no_coords, sample_name="noseg_sample")
 
     def _chr_sizes_path(self, tmp_path, bw_path):
         bw = pyBigWig.open(bw_path)
@@ -683,3 +682,62 @@ class TestRunQuantExtra:
         paqr3.run_quant(segments_tsv, sample_name="obs_sample")
         # BigWig may or may not exist depending on whether any PAS pass,
         # but the code path (line 223) must be executed without error.
+
+
+# ---------------------------------------------------------------------------
+# `paqr3 full` must give exactly the same results as `segment` + `quant`
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def results(tmp_path_factory, synthetic_data):
+    """Outputs of `segment` + `quant` ("split") and `full` on the
+    synthetic data set."""
+    s = synthetic_data
+    out: dict[str, dict[str, pd.DataFrame]] = {}
+    for mode in ("split", "full"):
+        out_dir = tmp_path_factory.mktemp(mode)
+        paqr3 = PAQR3(
+            annotation_file=s["gtf"],
+            pas_atlas_file=s["atlas"],
+            coverage_bw_pos=s["bw_pos"],
+            coverage_bw_neg=s["bw_neg"],
+            output_dir=str(out_dir),
+            downstream_exon_extension=200,
+            merge_distance=5,
+            max_pas_count=10,
+            use_gzip=False,
+        )
+        if mode == "split":
+            paqr3.run_quant(paqr3.run_segment(), sample_name="s")
+        else:
+            paqr3.run_full(sample_name="s")
+        out[mode] = {
+            t: pd.read_csv(
+                out_dir / "s_results" / f"s_{t}_results.tsv", sep="\t"
+            )
+            for t in ("segment", "subsegment", "pas")
+        }
+    return out
+
+
+class TestFullMatchesSegmentQuant:
+    @pytest.mark.parametrize("table", ["segment", "subsegment", "pas"])
+    def test_outputs_identical(self, results, table):
+        pd.testing.assert_frame_equal(
+            results["split"][table], results["full"][table]
+        )
+
+    @pytest.mark.parametrize("mode", ["split", "full"])
+    def test_cluster_drop_split_by_atlas_rpm(self, results, mode):
+        # Each PAS pair is one cluster; its drop is split 90:10 by atlas RPM.
+        usage = results[mode]["pas"].set_index("pas_id")["observed_usage"]
+        for prefix in ("plus", "minus"):
+            a = usage[f"{prefix}_pair_a"]
+            b = usage[f"{prefix}_pair_b"]
+            assert a / (a + b) == pytest.approx(0.9)
+
+    def test_pas_coordinates_are_integers(self, results):
+        pas = results["split"]["pas"]
+        assert pas["start"].dtype == "int64"
+        assert pas["end"].dtype == "int64"

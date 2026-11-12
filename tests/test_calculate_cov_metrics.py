@@ -330,10 +330,10 @@ class TestCalculateCoveragesRun:
     @pytest.fixture(scope="class")
     def subsegments_df(self, test_gtf, test_atlas):
         from paqr3.construct_segments import ConstructSegments
+        from paqr3.pipeline import _prepare_subsegments
 
         cs = ConstructSegments(test_gtf, test_atlas, 200)
-        cs.compute(merge_distance=5)
-        return cs.create_subsegments_dataframe()
+        return _prepare_subsegments(cs.run(merge_distance=5))
 
     def test_run_returns_two_dataframes(
         self, subsegments_df, test_bw_pos, test_bw_neg
@@ -715,3 +715,23 @@ class TestEvaluatePasUsageModels:
         with open(debug_path) as fh:
             data = json.load(fh)
         assert isinstance(data, list)
+
+
+class TestCheckBigwigChroms:
+    def _cc(self, synthetic_data):
+        return CalculateCoverages(
+            synthetic_data["bw_pos"], synthetic_data["bw_neg"]
+        )
+
+    def test_no_shared_chrom_raises(self, synthetic_data):
+        df = pd.DataFrame({"chrom": ["1"], "strand": ["+"]})
+        with pytest.raises(ValueError, match="naming convention"):
+            self._cc(synthetic_data).check_bigwig_chroms(df)
+
+    def test_partially_missing_chroms_warn(self, synthetic_data, caplog):
+        # No '-'-strand rows: that strand's check is skipped.
+        df = pd.DataFrame({"chrom": ["chr1", "chr2"], "strand": ["+", "+"]})
+        with caplog.at_level("WARNING", logger="paqr3.calculate_cov_metrics"):
+            self._cc(synthetic_data).check_bigwig_chroms(df)
+        assert "1 of 2 chromosome(s) with '+'-strand" in caplog.text
+        assert "'-'-strand" not in caplog.text

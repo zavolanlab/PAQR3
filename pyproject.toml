@@ -45,7 +45,7 @@ Issues = "https://github.com/zavolanlab/PAQR3/issues"
 version = { attr = "paqr3.version.__version__" }
 
 [tool.setuptools.packages.find]
-include = ["paqr3*"]
+where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -53,7 +53,7 @@ addopts = "-v"
 
 [tool.coverage.run]
 source = ["paqr3"]
-omit = ["paqr3/version.py"]
+omit = ["*/paqr3/version.py"]
 
 [tool.ruff]
 line-length = 79
