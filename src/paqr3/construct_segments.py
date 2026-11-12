@@ -12,6 +12,8 @@ from intervaltree import Interval, IntervalTree  # type: ignore
 from paqr3.models import Gene, Region, Transcript
 
 logger = logging.getLogger(__name__)
+# gtfparse logs every attribute-parsing chunk at INFO; keep only warnings.
+logging.getLogger("gtfparse").setLevel(logging.WARNING)
 
 # PAS atlas BED columns used: chrom, start, end, name, score (= RPM),
 # strand (BED columns 1-6).
