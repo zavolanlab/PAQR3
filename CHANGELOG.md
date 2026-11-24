@@ -4,6 +4,28 @@ All notable changes to PAQR3 are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased] (branch f_stat_update, experimental)
+
+### Added
+
+- `--posterior-blend rpm|usage`: `usage` blends the within-segment shares
+  (`w · observed_usage + (1 − w) · atlas_usage`), so the weight of the data
+  no longer depends on the gene's expression; `rpm` is the previous
+  RPM-scale blend.
+
+### Changed
+
+- The posterior is now the usage blend by default (`--posterior-blend usage`);
+  `posterior_rpm` is the segment's observed RPM split by the posterior usage.
+  Use `--posterior-blend rpm` for the previous behaviour.
+- `eta_sq` column in the segment results (eta² of the highest-F pattern);
+  the debug JSON reports F and eta² of every evaluated pattern and of the
+  pattern used.
+
+### Removed
+
+- Gene-level usage (`gene_level_usage` column, `CalculateGeneLevelUsage`).
+
 ## [0.8.0] - Unreleased
 
 First public release.

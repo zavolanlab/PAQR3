@@ -101,15 +101,22 @@ p-value.
 
 **3. Posterior usage.** The atlas expresses PAS expression in RPM. To combine
 the two, PAQR3 converts the drops of all quantified PAS of a sample into RPM
-and blends them with the atlas:
+and blends them with the atlas (w = `--posterior-usage-weight`, default 0.5).
+By default (`--posterior-blend usage`) the within-segment shares are blended,
+with the same weight in every segment:
 
-    observed_rpm  = drop / sum of the drops of all quantified PAS × 10^6
-    posterior_rpm = w · observed_rpm + (1 − w) · atlas_rpm      w = --posterior-usage-weight (default 0.5)
-    posterior_usage  = posterior_rpm / sum of posterior_rpm in the segment
-    gene_level_usage = posterior_rpm / sum of posterior_rpm in the gene
+    observed_rpm    = drop / sum of the drops of all quantified PAS × 10^6
+    posterior_usage = w · observed_usage + (1 − w) · atlas_usage
+    posterior_rpm   = posterior_usage × sum of observed_rpm in the segment
 
-`posterior_usage` compares the PAS of one segment; `gene_level_usage`
-compares all quantified PAS of a gene across its segments.
+With `--posterior-blend rpm` (the behaviour before this option existed) the
+RPMs are blended instead:
+
+    posterior_rpm   = w · observed_rpm + (1 − w) · atlas_rpm
+    posterior_usage = posterior_rpm / sum of posterior_rpm in the segment
+
+Because `observed_rpm` grows with the gene's expression and `atlas_rpm` does
+not, the data then weigh more in highly expressed genes.
 
 ## Outputs
 
@@ -128,6 +135,7 @@ given. Coordinates are 0-based, half-open (as in BED).
 | `n_pas` | number of PAS in the segment |
 | `status` | see below |
 | `f_stat` | F of the best kept pattern; empty for single-PAS segments and segments that are not quantified |
+| `eta_sq` | η² (SS_between / SS_total) of that same pattern; empty where `f_stat` is |
 | `sum_drop_cov` | sum of the coverage drops; empty if not quantified |
 
 | `status` | Meaning |
@@ -158,9 +166,8 @@ given. Coordinates are 0-based, half-open (as in BED).
 | `observed_usage` | share of the segment's coverage drop |
 | `atlas_usage` | share of the segment's atlas RPM |
 | `posterior_usage` | share of the segment's posterior RPM |
-| `gene_level_usage` | share of the gene's posterior RPM |
 
-Each usage column sums to 1 per segment (`gene_level_usage`: per gene).
+Each usage column sums to 1 per segment.
 
 **Optional BigWigs** (`--emit`, requires `-cs`), one per strand
 (`<sample>_<value>.pos.bw` / `.neg.bw`):
@@ -183,6 +190,7 @@ Each usage column sums to 1 per segment (`gene_level_usage`: per gene).
 | `-mpc`, `--max-pas-count` | 10 | maximum PAS clusters per segment |
 | `-fst`, `--f-stat-threshold` | 100 | minimum F for a usage pattern |
 | `-puw`, `--posterior-usage-weight` | 0.5 | weight of the data vs. the atlas, 0–1 |
+| `-pb`, `--posterior-blend` | usage | blend RPMs (`rpm`) or within-segment usages (`usage`); see Method |
 | `-t`, `--threads` | 1 | threads/processes for coverage reading and testing |
 
 ## Citation
