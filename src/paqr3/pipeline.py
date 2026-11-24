@@ -10,7 +10,6 @@ import pandas as pd  # type: ignore
 import pyBigWig  # type: ignore
 
 from paqr3.calculate_cov_metrics import CalculateCoverages
-from paqr3.calculate_gene_level_usages import CalculateGeneLevelUsage
 from paqr3.calculate_posterior_usage import CalculatePosteriorUsage
 from paqr3.construct_segments import (
     SEGMENTS_TSV_COLUMNS,
@@ -210,6 +209,7 @@ class PAQR3:
         f_stat_threshold: float = 100.0,
         posterior_usage_weight: float = 0.5,
         pas_cluster_distance: int = 250,
+        posterior_blend: str = "usage",
         n_threads: int = 1,
         emit: list[str] | None = None,
         chr_sizes_file: str | None = None,
@@ -225,6 +225,7 @@ class PAQR3:
         self.f_stat_threshold = f_stat_threshold
         self.posterior_usage_weight = posterior_usage_weight
         self.pas_cluster_distance = pas_cluster_distance
+        self.posterior_blend = posterior_blend
         self.n_threads = n_threads
         self.emit = emit
         self.chr_sizes_file = chr_sizes_file
@@ -443,9 +444,10 @@ class PAQR3:
             ", ".join(f"{k}={v}" for k, v in counts.items()),
         )
 
-        cpu = CalculatePosteriorUsage(weight=self.posterior_usage_weight)
+        cpu = CalculatePosteriorUsage(
+            weight=self.posterior_usage_weight, blend=self.posterior_blend
+        )
         posterior_df = cpu.compute(usage_df)
-        gene_usage_df = CalculateGeneLevelUsage(posterior_df).compute()
 
         # _segment_results.tsv (coordinates: min start / max end over
         # the segment's subsegments).
@@ -471,6 +473,7 @@ class PAQR3:
                 "n_pas",
                 "status",
                 "f_stat",
+                "eta_sq",
                 "sum_drop_cov",
             ]
         ].rename(columns={"chrom": "chr"})
@@ -556,8 +559,7 @@ class PAQR3:
             }
         )
         pas_results = (
-            pas_usage.merge(pas_coords, on="pas_id", how="left")
-            .merge(gene_usage_df, on="subsegment_id", how="left")[
+            pas_usage.merge(pas_coords, on="pas_id", how="left")[
                 [
                     "chrom",
                     "start",
@@ -568,7 +570,6 @@ class PAQR3:
                     "atlas_usage",
                     "observed_usage",
                     "posterior_usage",
-                    "gene_level_usage",
                 ]
             ]
             .rename(columns={"chrom": "chr"})

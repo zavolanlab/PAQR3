@@ -19,9 +19,9 @@ from paqr3.pipeline import _prepare_subsegments
 from tests.conftest import EXPECTED_STATUS
 
 
-def _cov(level: float, n: int = 50) -> np.ndarray:
-    """Coverage around level with a little within-group variance."""
-    return np.array([level - 1, level + 1] * (n // 2), dtype=float)
+def _cov(level: float, n: int = 50, noise: float = 1) -> np.ndarray:
+    """Coverage around level with some within-group variance."""
+    return np.array([level - noise, level + noise] * (n // 2), dtype=float)
 
 
 def _sub(pas_id: str, coverage, **extra) -> dict:
@@ -57,6 +57,13 @@ def _sub(pas_id: str, coverage, **extra) -> dict:
             [_sub("p1", [10] * 4), _sub("p2", [10] * 4), _sub(".", [10] * 4)],
             {"f_stat_threshold": 0},
         ),
+        # Same with within-group noise: the greedy union accepts no
+        # (zero-drop) pattern, so the selected pattern is a single group.
+        (
+            "no_drop",
+            [_sub("p1", _cov(10)), _sub("p2", _cov(10)), _sub(".", _cov(10))],
+            {"f_stat_threshold": 0},
+        ),
     ],
 )
 def test_segment_status(status, subsegments, kwargs):
@@ -84,6 +91,27 @@ def test_usage_is_share_of_coverage_drops():
     assert result["drop_cov"] == pytest.approx([50.0, 40.0])
     assert result["pas_usage"] == pytest.approx({"p1": 5 / 9, "p2": 4 / 9})
     assert result["f_stat"] >= 100
+
+
+def test_eta_sq_reported_with_f():
+    # 1000 bases per group, means 10 -> 9 -> 9 with variance 1: the best
+    # pattern (cut after p1) has F ~ 666 but explains only
+    # eta² = SS_between / SS_total = (2n/3) / (2n/3 + 3n) = 2/11.
+    result = evaluate_all_pas_usage_patterns(
+        [_sub("p1", _cov(10, 1000)), _sub("p2", _cov(9, 1000)),
+         _sub(".", _cov(9, 1000))],
+        "seg",
+    )
+    assert result["f_stat"] == pytest.approx(666.22, abs=0.01)
+    assert result["eta_sq"] == pytest.approx(2 / 11)
+    assert result["used_combos"][0]["eta_sq"] == pytest.approx(2 / 11)
+    # The union also takes the zero-height cut p2 | tail (still monotone);
+    # the debug JSON reports F and eta² of that pattern too.
+    info = result["debug_info"]
+    assert info["selected_pattern"] == [1, 1]
+    used = next(c for c in result["used_combos"] if c["pattern"] == [1, 1])
+    assert info["selected_f_stat"] == pytest.approx(used["f_stat"])
+    assert info["selected_eta_sq"] == pytest.approx(2 / 11)
 
 
 def test_pas_at_segment_3p_end_has_no_drop():

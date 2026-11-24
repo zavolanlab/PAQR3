@@ -42,6 +42,7 @@ QUANT_DEFAULTS = {
     "f_stat_threshold": 100.0,
     "posterior_usage_weight": 0.5,
     "pas_cluster_distance": 250,
+    "posterior_blend": "usage",
     "n_threads": 1,
     "emit": None,
     "chr_sizes_file": None,
@@ -79,7 +80,7 @@ def test_options_forwarded(paths):
             _args("full", paths)
             + [
                 "-de", "300", "-mpc", "5", "-fst", "1e3", "-puw", "0.3",
-                "-cd", "100", "-t", "4", "--no-gzip", "-sid", "S",
+                "-cd", "100", "-pb", "rpm", "-t", "4", "--no-gzip", "-sid", "S",
                 "-e", "observed", "atlas", "-cs", paths["sizes"],
             ]
         )
@@ -90,6 +91,7 @@ def test_options_forwarded(paths):
         "f_stat_threshold": 1000.0,
         "posterior_usage_weight": 0.3,
         "pas_cluster_distance": 100,
+        "posterior_blend": "rpm",
         "n_threads": 4,
         "emit": ["observed", "atlas"],
         "chr_sizes_file": paths["sizes"],
@@ -130,6 +132,7 @@ def test_emit_requires_existing_chr_sizes(paths, capsys, sizes):
         ["-puw", "1.5"],  # weight outside [0, 1]
         ["-puw", "-0.1"],
         ["-fst", "high"],  # not a number
+        ["-pb", "gene"],  # unknown posterior blend
         ["-e", "bogus"],  # unknown emit mode
     ],
 )

@@ -91,6 +91,9 @@ class TestResults:
             "gene_plus:T001", "gene_minus:T001", "gene_multi:T001"
         }
         assert (seg.loc[has_f, "f_stat"] >= 100).all()
+        # eta² accompanies every F-statistic and is a fraction of variance.
+        assert seg["eta_sq"].notna().equals(seg["f_stat"].notna())
+        assert seg.loc[has_f, "eta_sq"].between(0, 1).all()
 
     def test_only_quantified_segments_report_pas(self, results):
         # multi_edge sits on its segment's 5' edge; single_a was combined
@@ -119,26 +122,29 @@ class TestResults:
         assert sums == pytest.approx(1.0)
 
     def test_posterior_is_equal_blend_of_observed_and_atlas(self, results):
+        # Default: usage blend with weight 0.5.
+        pas = results["split"]["pas"]
+        blend = 0.5 * pas["observed_usage"] + 0.5 * pas["atlas_usage"]
+        assert pas["posterior_usage"].to_numpy() == pytest.approx(
+            blend.to_numpy()
+        )
+        # posterior_rpm splits each segment's observed RPM.
         sub = results["split"]["subsegment"].dropna(subset=["observed_rpm"])
         assert sub["observed_rpm"].sum() == pytest.approx(1e6)
-        blend = 0.5 * sub["observed_rpm"] + 0.5 * sub["atlas_rpm"]
+        assert sub["posterior_rpm"].sum() == pytest.approx(1e6)
+
+    def test_rpm_blend(self, tmp_path, synthetic_data, segments_tsv):
+        _paqr3(
+            synthetic_data, tmp_path, posterior_blend="rpm",
+            posterior_usage_weight=0.25,
+        ).run_quant(segments_tsv, sample_name="s")
+        sub = _read(tmp_path / "s_results", "s", "subsegment").dropna(
+            subset=["observed_rpm"]
+        )
+        blend = 0.25 * sub["observed_rpm"] + 0.75 * sub["atlas_rpm"]
         assert sub["posterior_rpm"].to_numpy() == pytest.approx(
             blend.to_numpy()
         )
-
-    def test_gene_level_usage_spans_segments(self, results):
-        pas = results["split"]["pas"]
-        gene = pas["subsegment_id"].str.split(":").str[0]
-        sums = pas.groupby(gene)["gene_level_usage"].sum().to_numpy()
-        assert sums == pytest.approx(1.0)
-        # Equal to posterior_usage for single-segment genes, smaller for
-        # gene_multi (its PAS are spread over two segments).
-        single = gene != "gene_multi"
-        assert pas.loc[single, "gene_level_usage"].to_numpy() == (
-            pytest.approx(pas.loc[single, "posterior_usage"].to_numpy())
-        )
-        multi = pas[~single]
-        assert (multi["gene_level_usage"] < multi["posterior_usage"]).all()
 
     def test_coordinates(self, results):
         pas = results["split"]["pas"].set_index("pas_id")

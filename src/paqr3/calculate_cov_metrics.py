@@ -39,6 +39,7 @@ def _skipped_result(status, unique_pas_ids, debug_info=None):
         "status": status,
         "pas_usage": {},
         "f_stat": None,
+        "eta_sq": None,
         "drop_cov": [],
         "sum_drop_cov": None,
         "used_combos": [],
@@ -105,9 +106,10 @@ def evaluate_all_pas_usage_patterns(
     Returns:
         Dict with keys status (one of the STATUS_* values), pas_usage
         ({pas_id: usage}; empty unless status is "quantified"), f_stat
-        (best passing pattern; None for single-PAS and skipped
-        segments), drop_cov (per PAS, in unique_pas_ids order),
-        sum_drop_cov, used_combos, debug_info and unique_pas_ids.
+        and eta_sq (of the highest-F passing pattern; None for
+        single-PAS and skipped segments), drop_cov (per PAS, in
+        unique_pas_ids order), sum_drop_cov, used_combos, debug_info and
+        unique_pas_ids.
     """
     coverage_arrays = [s["coverage"] for s in subsegments]
     pas_ids = [str(s["pas_id"]) for s in subsegments]
@@ -147,6 +149,7 @@ def evaluate_all_pas_usage_patterns(
             "status": STATUS_QUANTIFIED,
             "pas_usage": {pid: 1.0},
             "f_stat": None,
+            "eta_sq": None,
             "drop_cov": [drop],
             "sum_drop_cov": drop,
             "used_combos": [],
@@ -241,6 +244,41 @@ def evaluate_all_pas_usage_patterns(
         arr = _group_array(indices)
         return float(np.mean(arr)) if len(arr) > 0 else 0.0
 
+    def _anova(groups):
+        """One-way ANOVA of the coverage over the given groups.
+
+        Each base is one observation.
+
+        Args:
+            groups: Lists of coverage indices, one non-empty list per
+                group.  A single group (no accepted cut) gives (0, 0).
+
+        Returns:
+            (f_stat, eta_sq) tuple.  f_stat is 0 when undefined (no
+            within-group variance or degrees of freedom); eta_sq is
+            SS_between / SS_total, 0 when undefined.
+        """
+        group_arrays = [_group_array(g) for g in groups]
+        all_means = [_group_mean(g) for g in groups]
+        all_covs = np.concatenate(group_arrays)
+        overall_mean = float(np.mean(all_covs))
+        ss_between = sum(
+            len(arr) * (gm - overall_mean) ** 2
+            for arr, gm in zip(group_arrays, all_means, strict=True)
+        )
+        ss_within = sum(
+            float(np.sum((arr - gm) ** 2))
+            for arr, gm in zip(group_arrays, all_means, strict=True)
+        )
+        # Coverage is NaN-free (nan_to_num on read), so the sums are finite.
+        ss_total = ss_between + ss_within
+        eta_sq = ss_between / ss_total if ss_total > 0 else 0.0
+        df_b = len(groups) - 1
+        df_w = len(all_covs) - len(groups)
+        if df_b == 0 or df_w == 0 or ss_within == 0:
+            return 0.0, eta_sq
+        return (ss_between / df_b) / (ss_within / df_w), eta_sq
+
     combos_info = []
 
     def _dfs(k, g_start, prev_mean, groups, bits):
@@ -270,36 +308,13 @@ def evaluate_all_pas_usage_patterns(
             complete = groups + ([last_group] if last_group else [])
             if len(complete) < 2:
                 return  # single group — df_between = 0
-            all_means = [_group_mean(g) for g in complete]
-            group_arrays = [_group_array(g) for g in complete]
-            all_covs = np.concatenate(group_arrays)
-            overall_mean = float(np.mean(all_covs))
-            ss_between = sum(
-                len(arr) * (gm - overall_mean) ** 2
-                for arr, gm in zip(group_arrays, all_means, strict=True)
-            )
-            ss_within = sum(
-                float(np.sum((arr - gm) ** 2))
-                for arr, gm in zip(group_arrays, all_means, strict=True)
-            )
-            df_b = len(complete) - 1
-            df_w = len(all_covs) - len(complete)
-            if (
-                df_b == 0
-                or df_w == 0
-                or ss_within == 0
-                or np.isnan(ss_within)
-                or np.isnan(ss_between)
-            ):
-                f_stat_val = 0.0
-            else:
-                f_stat_val = (ss_between / df_b) / (ss_within / df_w)
+            f_stat_val, eta_sq_val = _anova(complete)
             logger.debug(
-                "DEBUG: Segment %s pattern %s: f_stat=%.3f",
-                segment_id, tuple(bits), f_stat_val,
+                "DEBUG: Segment %s pattern %s: f_stat=%.3f eta_sq=%.3f",
+                segment_id, tuple(bits), f_stat_val, eta_sq_val,
             )
             if f_stat_val >= f_stat_threshold:
-                combos_info.append((tuple(bits), f_stat_val))
+                combos_info.append((tuple(bits), f_stat_val, eta_sq_val))
             return
 
         # Option A: cut at cluster k (bit = 1).
@@ -382,12 +397,14 @@ def evaluate_all_pas_usage_patterns(
     # Accumulate each pattern's bits into the active union only when the
     # result remains monotone.  A skipped pattern does not end the loop —
     # later patterns with different bits may still be compatible.
-    # Because each individual pattern is monotone (DFS guarantee), the
-    # first (highest-F) pattern is always accepted.
-    active_pattern: list[int] = [0] * m
-    for pat, _fval in sorted(
-        combos_info, key=lambda x: x[1], reverse=True
-    ):
+    # Each pattern is non-increasing (DFS guarantee), so the first
+    # (highest-F) pattern is accepted unless all its drops are 0, which
+    # only happens on flat coverage with an F threshold of 0; then no cut
+    # is accepted and the segment ends as no_drop below.
+    # A stable sort keeps DFS order among equal F values.
+    by_f = sorted(combos_info, key=lambda x: x[1], reverse=True)
+    active_pattern = [0] * m
+    for pat, _fval, _eta in by_f:
         candidate = [max(active_pattern[i], pat[i]) for i in range(m)]
         if candidate == active_pattern:
             continue  # no new bits to add
@@ -441,7 +458,9 @@ def evaluate_all_pas_usage_patterns(
         (d / sum_union_drops if sum_union_drops > 0 else 0.0)
         for d in drop_per_pas
     ]
-    best_f = max(f_val for _, f_val in combos_info)
+    _, best_f, best_eta_sq = by_f[0]
+    # One group (and F = eta² = 0) when the union accepted no cut.
+    selected_f, selected_eta_sq = _anova(groups)
 
     logger.debug(
         "DEBUG: Segment %s cluster_drops: %s", segment_id, cluster_drops,
@@ -454,7 +473,8 @@ def evaluate_all_pas_usage_patterns(
     )
 
     used_combos = [
-        {"pattern": list(pat), "f_stat": f_val} for pat, f_val in combos_info
+        {"pattern": list(pat), "f_stat": f_val, "eta_sq": eta}
+        for pat, f_val, eta in combos_info
     ]
     debug_info = {
         "threshold": f_stat_threshold,
@@ -465,6 +485,8 @@ def evaluate_all_pas_usage_patterns(
         "math_union_pattern": union_pattern,
         "math_union_monotone": orig_union_mono,
         "selected_pattern": active_pattern,
+        "selected_f_stat": selected_f,
+        "selected_eta_sq": selected_eta_sq,
     }
     # No accepted cut, or no positive drop (only possible with an F
     # threshold <= 0 on flat coverage): nothing to quantify.
@@ -479,6 +501,7 @@ def evaluate_all_pas_usage_patterns(
             for pid, usage in zip(unique_pas_ids, usage_per_pas, strict=True)
         },
         "f_stat": best_f,
+        "eta_sq": best_eta_sq,
         "drop_cov": drop_per_pas,
         "sum_drop_cov": sum_union_drops,
         "used_combos": used_combos,
@@ -591,7 +614,9 @@ USAGE_COLUMNS = [
     "observed_usage",
     "f_stat",
 ]
-SEGMENT_COLUMNS = ["segment_id", "n_pas", "status", "f_stat", "sum_drop_cov"]
+SEGMENT_COLUMNS = [
+    "segment_id", "n_pas", "status", "f_stat", "eta_sq", "sum_drop_cov"
+]
 
 
 class CalculateCoverages:
@@ -775,6 +800,7 @@ class CalculateCoverages:
                     "n_pas": len(result["unique_pas_ids"]),
                     "status": result["status"],
                     "f_stat": result["f_stat"],
+                    "eta_sq": result["eta_sq"],
                     "sum_drop_cov": result["sum_drop_cov"],
                 }
             )
