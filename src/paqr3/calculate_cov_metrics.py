@@ -39,13 +39,32 @@ def _skipped_result(status, unique_pas_ids, debug_info=None):
         "status": status,
         "pas_usage": {},
         "f_stat": None,
-        "eta_sq": None,
         "drop_cov": [],
         "sum_drop_cov": None,
         "used_combos": [],
         "debug_info": debug_info,
         "unique_pas_ids": unique_pas_ids,
     }
+
+
+def _coverage_stats(coverage):
+    """Sufficient statistics of a coverage array for the one-way ANOVA.
+
+    Args:
+        coverage: Per-base coverage (NaN-free numpy array).  BigWig
+            values are float32; they are summed in float64, since float32
+            sums of high coverage shift the mean enough to change F.
+
+    Returns:
+        (n_bases, mean_cov, cov_m2) tuple, cov_m2 being the sum of squared
+        deviations from the mean; (0, 0.0, 0.0) for an empty array.
+    """
+    coverage = np.asarray(coverage, dtype=np.float64)
+    n = len(coverage)
+    if n == 0:
+        return 0, 0.0, 0.0
+    mean = float(np.mean(coverage))
+    return n, mean, float(np.sum((coverage - mean) ** 2))
 
 
 def _assign_cluster_ids(
@@ -94,8 +113,9 @@ def evaluate_all_pas_usage_patterns(
     individual drops are then distributed proportionally by atlas_rpm.
 
     Args:
-        subsegments: List of sub-segment dicts with coverage (numpy
-            array), pas_id ("." for non-PAS), and optionally
+        subsegments: List of sub-segment dicts with the coverage
+            statistics n_bases, mean_cov and cov_m2 (see
+            _coverage_stats), pas_id ("." for non-PAS), and optionally
             pas_start, pas_end, atlas_rpm keys.
         segment_id: Used in debug log messages.
         max_pas_count: Skip segments with more clusters than this.
@@ -106,16 +126,16 @@ def evaluate_all_pas_usage_patterns(
     Returns:
         Dict with keys status (one of the STATUS_* values), pas_usage
         ({pas_id: usage}; empty unless status is "quantified"), f_stat
-        and eta_sq (of the highest-F passing pattern; None for
-        single-PAS and skipped segments), drop_cov (per PAS, in
+        (of the highest-F passing pattern; None for single-PAS and
+        skipped segments), drop_cov (per PAS, in
         unique_pas_ids order), sum_drop_cov, used_combos, debug_info and
         unique_pas_ids.
     """
-    coverage_arrays = [s["coverage"] for s in subsegments]
-    pas_ids = [str(s["pas_id"]) for s in subsegments]
-    computed_means = [
-        np.mean(cov) if len(cov) > 0 else 0.0 for cov in coverage_arrays
+    cov_stats = [
+        (s["n_bases"], s["mean_cov"], s["cov_m2"]) for s in subsegments
     ]
+    pas_ids = [str(s["pas_id"]) for s in subsegments]
+    computed_means = [mean for _, mean, _ in cov_stats]
     unique_pas_ids = [pid for pid in pas_ids if pid != "."]
 
     # 1) Early exit if all coverage zero
@@ -149,7 +169,6 @@ def evaluate_all_pas_usage_patterns(
             "status": STATUS_QUANTIFIED,
             "pas_usage": {pid: 1.0},
             "f_stat": None,
-            "eta_sq": None,
             "drop_cov": [drop],
             "sum_drop_cov": drop,
             "used_combos": [],
@@ -226,58 +245,52 @@ def evaluate_all_pas_usage_patterns(
 
     # 5) Evaluate every monotone cluster pattern via pruned DFS.
     #
-    # slices[k] now holds concatenated coverage indices for all PAS in
-    # cluster k.  The DFS explores cut/no-cut at each cluster boundary.
-    _concat_cache: dict = {}
+    # slices[k] now holds the sub-segment indices of all PAS in cluster k.
+    # The DFS explores cut/no-cut at each cluster boundary.  A group of
+    # sub-segments is summarised by its pooled (n_bases, mean, m2), so no
+    # per-base coverage is touched here.
+    _stats_cache: dict = {}
 
-    def _group_array(indices):
+    def _group_stats(indices):
         if len(indices) == 1:
-            return coverage_arrays[indices[0]]
+            return cov_stats[indices[0]]
         key = frozenset(indices)
-        if key not in _concat_cache:
-            _concat_cache[key] = np.concatenate(
-                [coverage_arrays[i] for i in indices]
-            )
-        return _concat_cache[key]
+        if key not in _stats_cache:
+            parts = [cov_stats[i] for i in indices]
+            n = sum(p[0] for p in parts)
+            mean = sum(p[0] * p[1] for p in parts) / n if n else 0.0
+            m2 = sum(p[2] + p[0] * (p[1] - mean) ** 2 for p in parts)
+            _stats_cache[key] = (n, mean, m2)
+        return _stats_cache[key]
 
     def _group_mean(indices):
-        arr = _group_array(indices)
-        return float(np.mean(arr)) if len(arr) > 0 else 0.0
+        return _group_stats(indices)[1]
 
     def _anova(groups):
         """One-way ANOVA of the coverage over the given groups.
 
-        Each base is one observation.
+        Each base is one observation; computed from the pooled group
+        statistics (identical to the per-base sums up to rounding).
 
         Args:
             groups: Lists of coverage indices, one non-empty list per
-                group.  A single group (no accepted cut) gives (0, 0).
+                group.  A single group (no accepted cut) gives 0.
 
         Returns:
-            (f_stat, eta_sq) tuple.  f_stat is 0 when undefined (no
-            within-group variance or degrees of freedom); eta_sq is
-            SS_between / SS_total, 0 when undefined.
+            The F-statistic; 0 when undefined (no within-group variance
+            or degrees of freedom).
         """
-        group_arrays = [_group_array(g) for g in groups]
-        all_means = [_group_mean(g) for g in groups]
-        all_covs = np.concatenate(group_arrays)
-        overall_mean = float(np.mean(all_covs))
-        ss_between = sum(
-            len(arr) * (gm - overall_mean) ** 2
-            for arr, gm in zip(group_arrays, all_means, strict=True)
-        )
-        ss_within = sum(
-            float(np.sum((arr - gm) ** 2))
-            for arr, gm in zip(group_arrays, all_means, strict=True)
-        )
+        stats = [_group_stats(g) for g in groups]
+        n_total = sum(n for n, _, _ in stats)
+        overall_mean = sum(n * mean for n, mean, _ in stats) / n_total
+        ss_between = sum(n * (mean - overall_mean) ** 2 for n, mean, _ in stats)
+        ss_within = sum(m2 for _, _, m2 in stats)
         # Coverage is NaN-free (nan_to_num on read), so the sums are finite.
-        ss_total = ss_between + ss_within
-        eta_sq = ss_between / ss_total if ss_total > 0 else 0.0
         df_b = len(groups) - 1
-        df_w = len(all_covs) - len(groups)
+        df_w = n_total - len(groups)
         if df_b == 0 or df_w == 0 or ss_within == 0:
-            return 0.0, eta_sq
-        return (ss_between / df_b) / (ss_within / df_w), eta_sq
+            return 0.0
+        return (ss_between / df_b) / (ss_within / df_w)
 
     combos_info = []
 
@@ -308,13 +321,13 @@ def evaluate_all_pas_usage_patterns(
             complete = groups + ([last_group] if last_group else [])
             if len(complete) < 2:
                 return  # single group — df_between = 0
-            f_stat_val, eta_sq_val = _anova(complete)
+            f_stat_val = _anova(complete)
             logger.debug(
-                "DEBUG: Segment %s pattern %s: f_stat=%.3f eta_sq=%.3f",
-                segment_id, tuple(bits), f_stat_val, eta_sq_val,
+                "DEBUG: Segment %s pattern %s: f_stat=%.3f",
+                segment_id, tuple(bits), f_stat_val,
             )
             if f_stat_val >= f_stat_threshold:
-                combos_info.append((tuple(bits), f_stat_val, eta_sq_val))
+                combos_info.append((tuple(bits), f_stat_val))
             return
 
         # Option A: cut at cluster k (bit = 1).
@@ -404,7 +417,7 @@ def evaluate_all_pas_usage_patterns(
     # A stable sort keeps DFS order among equal F values.
     by_f = sorted(combos_info, key=lambda x: x[1], reverse=True)
     active_pattern = [0] * m
-    for pat, _fval, _eta in by_f:
+    for pat, _fval in by_f:
         candidate = [max(active_pattern[i], pat[i]) for i in range(m)]
         if candidate == active_pattern:
             continue  # no new bits to add
@@ -458,9 +471,9 @@ def evaluate_all_pas_usage_patterns(
         (d / sum_union_drops if sum_union_drops > 0 else 0.0)
         for d in drop_per_pas
     ]
-    _, best_f, best_eta_sq = by_f[0]
-    # One group (and F = eta² = 0) when the union accepted no cut.
-    selected_f, selected_eta_sq = _anova(groups)
+    _, best_f = by_f[0]
+    # One group (and F = 0) when the union accepted no cut.
+    selected_f = _anova(groups)
 
     logger.debug(
         "DEBUG: Segment %s cluster_drops: %s", segment_id, cluster_drops,
@@ -473,8 +486,8 @@ def evaluate_all_pas_usage_patterns(
     )
 
     used_combos = [
-        {"pattern": list(pat), "f_stat": f_val, "eta_sq": eta}
-        for pat, f_val, eta in combos_info
+        {"pattern": list(pat), "f_stat": f_val}
+        for pat, f_val in combos_info
     ]
     debug_info = {
         "threshold": f_stat_threshold,
@@ -486,7 +499,6 @@ def evaluate_all_pas_usage_patterns(
         "math_union_monotone": orig_union_mono,
         "selected_pattern": active_pattern,
         "selected_f_stat": selected_f,
-        "selected_eta_sq": selected_eta_sq,
     }
     # No accepted cut, or no positive drop (only possible with an F
     # threshold <= 0 on flat coverage): nothing to quantify.
@@ -501,7 +513,6 @@ def evaluate_all_pas_usage_patterns(
             for pid, usage in zip(unique_pas_ids, usage_per_pas, strict=True)
         },
         "f_stat": best_f,
-        "eta_sq": best_eta_sq,
         "drop_cov": drop_per_pas,
         "sum_drop_cov": sum_union_drops,
         "used_combos": used_combos,
@@ -541,52 +552,53 @@ def process_segment(
     return segment_id, subsegments, result
 
 
-def _read_coverage_batch(batch, bw_pos_path, bw_neg_path):
-    """Read BigWig coverage for a batch of sub-segment rows.
+def _read_values(bw, chrom, start, end):
+    """NaN-free coverage of [start, end); empty if the region is unreadable."""
+    try:
+        return np.nan_to_num(bw.values(chrom, start, end, numpy=True), nan=0.0)
+    except RuntimeError:
+        return np.array([])
 
-    Opens strand-specific handles once, reads coverage for each row,
-    then closes. Safe for ThreadPoolExecutor workers (each thread owns
-    its handles; BigWig reads release the GIL).
+
+def _read_coverage_batch(segments, bw_pos_path, bw_neg_path):
+    """Coverage statistics for a batch of segments.
+
+    Reads each segment's span once and slices its sub-segments from it.
+    If the span cannot be read (e.g. chromosome missing from the
+    BigWig), every sub-segment is read on its own, and an unreadable
+    one gets empty coverage.  Opens its own BigWig handles, so it can
+    run in a worker process (pyBigWig holds the GIL, so threads would
+    not read in parallel).
 
     Args:
-        batch: Iterable of namedtuples with gene_id, segment_id,
-            subsegment_id, chrom, start, end, strand, pas_id fields.
+        segments: Iterable of (chrom, strand, starts, ends) tuples, one
+            per segment, starts/ends listing its sub-segments.
         bw_pos_path: Path to the positive-strand BigWig file.
         bw_neg_path: Path to the negative-strand BigWig file.
 
     Returns:
-        List of dicts with gene_id, segment_id, subsegment_id, pas_id,
-        mean_cov, coverage.
+        List of (n_bases, mean_cov, cov_m2) tuples (see _coverage_stats),
+        one per sub-segment in input order.
     """
     bw_pos = pyBigWig.open(bw_pos_path)
     bw_neg = pyBigWig.open(bw_neg_path)
-    rows_out = []
-    for row in batch:
-        chrom = row.chrom
-        start = row.start
-        end = row.end
-        strand = row.strand
+    stats = []
+    for chrom, strand, starts, ends in segments:
         bw = bw_pos if strand == "+" else bw_neg
+        lo, hi = min(starts), max(ends)
         try:
-            coverage = bw.values(chrom, start, end, numpy=True)
-            coverage = np.nan_to_num(coverage, nan=0.0)
+            span = bw.values(chrom, lo, hi, numpy=True)
         except RuntimeError:
-            coverage = np.array([])
-
-        mean_cov = np.nanmean(coverage) if len(coverage) > 0 else 0.0
-        rows_out.append(
-            {
-                "gene_id": row.gene_id,
-                "segment_id": row.segment_id,
-                "subsegment_id": row.subsegment_id,
-                "pas_id": row.pas_id,
-                "mean_cov": mean_cov,
-                "coverage": coverage,
-            }
-        )
+            span = None
+        for start, end in zip(starts, ends, strict=True):
+            if span is None:
+                coverage = _read_values(bw, chrom, start, end)
+            else:
+                coverage = np.nan_to_num(span[start - lo : end - lo], nan=0.0)
+            stats.append(_coverage_stats(coverage))
     bw_pos.close()
     bw_neg.close()
-    return rows_out
+    return stats
 
 
 def _mp_context():
@@ -615,7 +627,7 @@ USAGE_COLUMNS = [
     "f_stat",
 ]
 SEGMENT_COLUMNS = [
-    "segment_id", "n_pas", "status", "f_stat", "eta_sq", "sum_drop_cov"
+    "segment_id", "n_pas", "status", "f_stat", "sum_drop_cov"
 ]
 
 
@@ -694,51 +706,73 @@ class CalculateCoverages:
                 )
 
     def calculate_coverage_metrics(self, subsegments_df, n_threads=1):
-        """Read BigWig coverage for every sub-segment.
+        """Read BigWig coverage statistics for every sub-segment.
 
-        When n_threads > 1, splits work across threads (BigWig reads
-        release the GIL, so threads provide real I/O parallelism).
+        Sub-segments are grouped by segment so each segment's span is
+        read once.  When n_threads > 1, segments are split across worker
+        processes.
 
         Args:
             subsegments_df: DataFrame with gene_id, segment_id,
                 subsegment_id, chrom, start, end, strand, pas_id.
-            n_threads: Number of threads (1 = sequential).
+            n_threads: Number of worker processes (1 = sequential).
 
         Returns:
-            DataFrame with one row per sub-segment and columns gene_id,
-            segment_id, subsegment_id, pas_id, mean_cov, coverage.
+            DataFrame with one row per sub-segment (input order) and
+            columns gene_id, segment_id, subsegment_id, pas_id, mean_cov,
+            n_bases, cov_m2.
         """
         self.check_bigwig_chroms(subsegments_df)
-        rows = list(subsegments_df.itertuples(index=False))
+        seg_codes, _ = pd.factorize(subsegments_df["segment_id"])
+        order = np.argsort(seg_codes, kind="stable")
+        rows_per_segment = np.split(
+            order, np.flatnonzero(np.diff(seg_codes[order])) + 1
+        )
+        chroms = subsegments_df["chrom"].to_numpy()
+        strands = subsegments_df["strand"].to_numpy()
+        starts = subsegments_df["start"].to_numpy()
+        ends = subsegments_df["end"].to_numpy()
+        segments = [
+            (chroms[r[0]], strands[r[0]], starts[r].tolist(), ends[r].tolist())
+            for r in rows_per_segment
+            if len(r)
+        ]
 
         if n_threads <= 1:
-            return pd.DataFrame(
-                _read_coverage_batch(
-                    rows, self.coverage_bw_pos, self.coverage_bw_neg
-                )
+            stats = _read_coverage_batch(
+                segments, self.coverage_bw_pos, self.coverage_bw_neg
             )
-
-        # Split rows into n_threads chunks; submit each to a thread.
-        chunk_size = max(1, (len(rows) + n_threads - 1) // n_threads)
-        chunks = [
-            rows[i : i + chunk_size] for i in range(0, len(rows), chunk_size)
-        ]
-        all_rows = []
-        with concurrent.futures.ThreadPoolExecutor(
-            max_workers=n_threads
-        ) as executor:
-            futures = [
-                executor.submit(
-                    _read_coverage_batch,
-                    chunk,
-                    self.coverage_bw_pos,
-                    self.coverage_bw_neg,
-                )
-                for chunk in chunks
+        else:
+            n_chunks = n_threads * 4
+            chunk_size = max(1, -(-len(segments) // n_chunks))
+            chunks = [
+                segments[i : i + chunk_size]
+                for i in range(0, len(segments), chunk_size)
             ]
-            for fut in futures:  # iterate in submission order → stable output
-                all_rows.extend(fut.result())
-        return pd.DataFrame(all_rows)
+            read = partial(
+                _read_coverage_batch,
+                bw_pos_path=self.coverage_bw_pos,
+                bw_neg_path=self.coverage_bw_neg,
+            )
+            with concurrent.futures.ProcessPoolExecutor(
+                max_workers=n_threads, mp_context=_mp_context()
+            ) as executor:
+                # map keeps submission order → stable output
+                stats = [s for part in executor.map(read, chunks) for s in part]
+
+        out = subsegments_df[
+            ["gene_id", "segment_id", "subsegment_id", "pas_id"]
+        ].reset_index(drop=True)
+        # stats follow the segment grouping; put them back in row order.
+        by_row = np.empty((len(out), 3))
+        by_row[np.concatenate(rows_per_segment)] = np.array(
+            stats, dtype=float
+        ).reshape(-1, 3)
+        return out.assign(
+            mean_cov=by_row[:, 1],
+            n_bases=by_row[:, 0].astype(np.int64),
+            cov_m2=by_row[:, 2],
+        )
 
     def evaluate_pas_usage_models(
         self,
@@ -753,8 +787,8 @@ class CalculateCoverages:
 
         Groups sub-segments by segment_id and runs
         evaluate_all_pas_usage_patterns on each. When n_procs > 1,
-        dispatches to a ProcessPoolExecutor; groups are converted to
-        dicts first to reduce pickle overhead.
+        dispatches to a ProcessPoolExecutor in chunks; groups are
+        converted to dicts first to reduce pickle overhead.
 
         Args:
             raw_cov_df: DataFrame from calculate_coverage_metrics.
@@ -770,10 +804,12 @@ class CalculateCoverages:
             segment_df has one row per segment (columns
             SEGMENT_COLUMNS), whatever its status.
         """
-        grouped = [
-            (seg_id, grp.to_dict("records"))
-            for seg_id, grp in raw_cov_df.groupby("segment_id", sort=False)
-        ]
+        # Group records by segment in order of first appearance (as
+        # groupby(sort=False), without a DataFrame per group).
+        by_segment: dict = {}
+        for rec in raw_cov_df.to_dict("records"):
+            by_segment.setdefault(rec["segment_id"], []).append(rec)
+        grouped = list(by_segment.items())
         func = partial(
             process_segment,
             max_pas_count=max_pas_count,
@@ -786,7 +822,10 @@ class CalculateCoverages:
             with concurrent.futures.ProcessPoolExecutor(
                 max_workers=n_procs, mp_context=_mp_context()
             ) as executor:
-                results = list(executor.map(func, grouped))
+                chunksize = max(1, len(grouped) // (n_procs * 16))
+                results = list(
+                    executor.map(func, grouped, chunksize=chunksize)
+                )
         else:
             results = [func(g) for g in grouped]
 
@@ -800,7 +839,6 @@ class CalculateCoverages:
                     "n_pas": len(result["unique_pas_ids"]),
                     "status": result["status"],
                     "f_stat": result["f_stat"],
-                    "eta_sq": result["eta_sq"],
                     "sum_drop_cov": result["sum_drop_cov"],
                 }
             )
@@ -857,13 +895,13 @@ class CalculateCoverages:
         """Run the full coverage and PAS usage pipeline.
 
         Computes coverage metrics and evaluates PAS usage models. Returns
-        a slimmed coverage table (coverage arrays dropped) alongside the
-        usage DataFrame.
+        a slimmed coverage table (coverage statistics dropped) alongside
+        the usage DataFrame.
 
         Args:
             subsegments_df: Sub-segment coordinate table.
             output_debug_json: Optional path for a JSON debug dump.
-            n_threads: Threads for BigWig reading and F-stat workers.
+            n_threads: Worker processes for BigWig reading and F-stats.
             max_pas_count: Skip segments with more clusters than this.
             f_stat_threshold: F-statistic threshold; falls back to
                 self.f_stat_threshold when None.
@@ -917,10 +955,9 @@ class CalculateCoverages:
             cluster_distance=cluster_distance,
         )
 
-        # Return a slimmed raw-coverage table (no large coverage arrays)
-        # for callers that need per-subsegment mean coverage (e.g. BigWig
-        # writing).  Drop the array column before freeing the full frame.
-        raw_cov_slim = raw_cov_df.drop(columns=["coverage"], errors="ignore")
+        # Return a slimmed raw-coverage table for callers that need
+        # per-subsegment mean coverage (e.g. BigWig writing).
+        raw_cov_slim = raw_cov_df.drop(columns=["n_bases", "cov_m2"])
         del raw_cov_df
 
         end_time = time.time()

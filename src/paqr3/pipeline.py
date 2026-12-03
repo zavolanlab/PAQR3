@@ -473,7 +473,6 @@ class PAQR3:
                 "n_pas",
                 "status",
                 "f_stat",
-                "eta_sq",
                 "sum_drop_cov",
             ]
         ].rename(columns={"chrom": "chr"})

@@ -4,28 +4,6 @@ All notable changes to PAQR3 are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased] (branch f_stat_update, experimental)
-
-### Added
-
-- `--posterior-blend rpm|usage`: `usage` blends the within-segment shares
-  (`w · observed_usage + (1 − w) · atlas_usage`), so the weight of the data
-  no longer depends on the gene's expression; `rpm` is the previous
-  RPM-scale blend.
-
-### Changed
-
-- The posterior is now the usage blend by default (`--posterior-blend usage`);
-  `posterior_rpm` is the segment's observed RPM split by the posterior usage.
-  Use `--posterior-blend rpm` for the previous behaviour.
-- `eta_sq` column in the segment results (eta² of the highest-F pattern);
-  the debug JSON reports F and eta² of every evaluated pattern and of the
-  pattern used.
-
-### Removed
-
-- Gene-level usage (`gene_level_usage` column, `CalculateGeneLevelUsage`).
-
 ## [0.8.0] - Unreleased
 
 First public release.
@@ -41,12 +19,20 @@ First public release.
   vs `1`); a warning if some segment chromosomes are missing from a BigWig.
 - PAS atlases may be gzip-compressed; leading `#`, `track` and `browser`
   lines are skipped.
+- `--posterior-blend rpm|usage` (see Changed).
+- The debug JSON reports the F of the pattern used (`selected_f_stat`)
+  besides those of every evaluated pattern.
 - `CITATION.cff` and this changelog.
 
 ### Changed
 
-- `--posterior-usage-weight` defaults to 0.5 (equal weight for observed and
-  atlas RPM) and must lie in [0, 1].
+- The posterior blends within-segment usages by default
+  (`--posterior-blend usage`): `posterior_usage = w · observed_usage +
+  (1 − w) · atlas_usage`, so the weight of the data no longer depends on the
+  gene's expression; `posterior_rpm` is the segment's observed RPM split by
+  the posterior usage. `--posterior-blend rpm` keeps the previous RPM-scale
+  blend.
+- `--posterior-usage-weight` (`w`) defaults to 0.5 and must lie in [0, 1].
 - `--f-stat-threshold` accepts floating-point values.
 - Output columns: the segments TSV uses `chr` and `pas_id` (was `chrom`,
   `overlapping_pas_id`); `rna_sum_drop_cov` is now `sum_drop_cov`;
@@ -59,7 +45,13 @@ First public release.
   `quant`/`full` requires `--chr-sizes`.
 - Packaging moved to `pyproject.toml` with a `src/` layout; the pipeline
   module is now `paqr3.pipeline`.
-- The F-statistic worker pool uses the `forkserver` start method.
+- Faster, leaner quantification (about 15x faster and 10x less memory per
+  sample): each segment's coverage is read in one BigWig call, BigWig
+  reading runs in worker processes (`-t`; pyBigWig holds the GIL, so
+  threads did not read in parallel), and the ANOVA works on per-sub-segment
+  count/mean/M2 in float64 instead of per-base arrays. F and usages agree
+  with the per-base computation up to floating-point rounding.
+- The worker pools use the `forkserver` start method.
 - BigWig output skips intervals that overlap an earlier one (e.g. from
   overlapping genes on the same strand) or extend past the chromosome end,
   with a warning, instead of failing.
@@ -68,6 +60,7 @@ First public release.
 
 ### Removed
 
+- Gene-level usage (`gene_level_usage` column, `CalculateGeneLevelUsage`).
 - `p_value` column (per-base coverage values are not independent, so the
   F-test p-value is not calibrated).
 - `--merge-distance` option.

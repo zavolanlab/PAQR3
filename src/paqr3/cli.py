@@ -363,7 +363,7 @@ def main() -> None:
         description=(
             "Read a segments TSV produced by 'paqr3 segment', compute "
             "coverage metrics, evaluate PAS usage models and output "
-            "posterior usage and gene-level summaries."
+            "posterior usage."
         ),
     )
     _add_common_args(p_quant)

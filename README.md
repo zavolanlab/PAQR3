@@ -54,7 +54,7 @@ the annotation and the atlas, or the segments and a BigWig, share no
 chromosome, and warns if some are missing from a BigWig.
 
 On the human genome (GENCODE, PolyASite 3.0), `segment` takes about 2 min and
-`quant` about 4 min per sample with 8 threads and about 8 GB of memory.
+`quant` about 15 s per sample with 8 threads and under 1 GB of memory.
 
 ## Method
 
@@ -135,7 +135,6 @@ given. Coordinates are 0-based, half-open (as in BED).
 | `n_pas` | number of PAS in the segment |
 | `status` | see below |
 | `f_stat` | F of the best kept pattern; empty for single-PAS segments and segments that are not quantified |
-| `eta_sq` | η² (SS_between / SS_total) of that same pattern; empty where `f_stat` is |
 | `sum_drop_cov` | sum of the coverage drops; empty if not quantified |
 
 | `status` | Meaning |
@@ -165,7 +164,7 @@ given. Coordinates are 0-based, half-open (as in BED).
 | `pas_id`, `subsegment_id` | PAS ID and the sub-segment upstream of it |
 | `observed_usage` | share of the segment's coverage drop |
 | `atlas_usage` | share of the segment's atlas RPM |
-| `posterior_usage` | share of the segment's posterior RPM |
+| `posterior_usage` | posterior usage within the segment (see Method) |
 
 Each usage column sums to 1 per segment.
 

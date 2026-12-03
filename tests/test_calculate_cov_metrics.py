@@ -1,7 +1,6 @@
 """Tests for paqr3.calculate_cov_metrics: the PAS usage model and the
 BigWig coverage reading."""
 
-import collections
 import json
 
 import numpy as np
@@ -11,6 +10,7 @@ import pytest
 from paqr3.calculate_cov_metrics import (
     CalculateCoverages,
     _assign_cluster_ids,
+    _coverage_stats,
     _read_coverage_batch,
     evaluate_all_pas_usage_patterns,
 )
@@ -25,7 +25,9 @@ def _cov(level: float, n: int = 50, noise: float = 1) -> np.ndarray:
 
 
 def _sub(pas_id: str, coverage, **extra) -> dict:
-    return {"pas_id": pas_id, "coverage": np.asarray(coverage, float), **extra}
+    n, mean, m2 = _coverage_stats(np.asarray(coverage, float))
+    return {"pas_id": pas_id, "n_bases": n, "mean_cov": mean, "cov_m2": m2,
+            **extra}
 
 
 # ---------------------------------------------------------------------------
@@ -93,25 +95,40 @@ def test_usage_is_share_of_coverage_drops():
     assert result["f_stat"] >= 100
 
 
-def test_eta_sq_reported_with_f():
+def test_f_of_best_and_selected_pattern():
     # 1000 bases per group, means 10 -> 9 -> 9 with variance 1: the best
-    # pattern (cut after p1) has F ~ 666 but explains only
-    # eta² = SS_between / SS_total = (2n/3) / (2n/3 + 3n) = 2/11.
+    # pattern (cut after p1) has F ~ 666.
     result = evaluate_all_pas_usage_patterns(
         [_sub("p1", _cov(10, 1000)), _sub("p2", _cov(9, 1000)),
          _sub(".", _cov(9, 1000))],
         "seg",
     )
     assert result["f_stat"] == pytest.approx(666.22, abs=0.01)
-    assert result["eta_sq"] == pytest.approx(2 / 11)
-    assert result["used_combos"][0]["eta_sq"] == pytest.approx(2 / 11)
     # The union also takes the zero-height cut p2 | tail (still monotone);
-    # the debug JSON reports F and eta² of that pattern too.
+    # the debug JSON reports the F of that pattern too.
     info = result["debug_info"]
     assert info["selected_pattern"] == [1, 1]
     used = next(c for c in result["used_combos"] if c["pattern"] == [1, 1])
     assert info["selected_f_stat"] == pytest.approx(used["f_stat"])
-    assert info["selected_eta_sq"] == pytest.approx(2 / 11)
+
+
+def test_pooled_anova_matches_per_base_anova():
+    # Pattern [1, 0] pools p2 and the tail (means 50 and 10) into one
+    # group; its F from the pooled statistics equals the per-base ANOVA.
+    rng = np.random.default_rng(0)
+    covs = [rng.poisson(lam, n).astype(float)
+            for lam, n in ((100, 300), (50, 200), (10, 500))]
+    result = evaluate_all_pas_usage_patterns(
+        [_sub("p1", covs[0]), _sub("p2", covs[1]), _sub(".", covs[2])],
+        "seg", f_stat_threshold=0,
+    )
+    used = {tuple(c["pattern"]): c["f_stat"] for c in result["used_combos"]}
+    groups = [covs[0], np.concatenate(covs[1:])]
+    grand = np.concatenate(groups).mean()
+    ss_b = sum(len(g) * (g.mean() - grand) ** 2 for g in groups)
+    ss_w = sum(((g - g.mean()) ** 2).sum() for g in groups)
+    expected = ss_b / (ss_w / (1000 - 2))
+    assert used[(1, 0)] == pytest.approx(expected, rel=1e-12)
 
 
 def test_pas_at_segment_3p_end_has_no_drop():
@@ -207,17 +224,12 @@ def test_parallel_run_matches_sequential(tmp_path, synthetic_data, subsegments):
 
 
 def test_chromosome_missing_from_bigwig_reads_as_zero(synthetic_data):
-    Row = collections.namedtuple(
-        "Row",
-        "gene_id segment_id subsegment_id chrom start end strand pas_id",
-    )
-    rows = _read_coverage_batch(
-        [Row("g", "g:T001", "g:T001:001", "chr2", 0, 100, "+", "p")],
+    stats = _read_coverage_batch(
+        [("chr2", "+", [0, 100], [100, 250])],
         synthetic_data["bw_pos"],
         synthetic_data["bw_neg"],
     )
-    assert rows[0]["mean_cov"] == 0.0
-    assert len(rows[0]["coverage"]) == 0
+    assert stats == [(0, 0.0, 0.0), (0, 0.0, 0.0)]
 
 
 class TestCheckBigwigChroms:
@@ -239,3 +251,14 @@ class TestCheckBigwigChroms:
             self._check(synthetic_data, ["chr1", "chr2"], ["+", "+"])
         assert "1 of 2 chromosome(s) with '+'-strand" in caplog.text
         assert "'-'-strand" not in caplog.text
+
+
+def test_coverage_stats_in_float64():
+    # BigWig values are float32; summing high coverage in float32 shifts
+    # the mean (and hence F) noticeably, so the statistics use float64.
+    cov = np.array([40123.1, 40124.9, 40122.0] * 300, dtype=np.float32)
+    n, mean, m2 = _coverage_stats(cov)
+    exact = cov.astype(np.float64)
+    assert n == 900
+    assert mean == pytest.approx(exact.mean(), rel=1e-15)
+    assert m2 == pytest.approx(((exact - exact.mean()) ** 2).sum(), rel=1e-12)

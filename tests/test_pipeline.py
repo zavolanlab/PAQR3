@@ -91,9 +91,7 @@ class TestResults:
             "gene_plus:T001", "gene_minus:T001", "gene_multi:T001"
         }
         assert (seg.loc[has_f, "f_stat"] >= 100).all()
-        # eta² accompanies every F-statistic and is a fraction of variance.
-        assert seg["eta_sq"].notna().equals(seg["f_stat"].notna())
-        assert seg.loc[has_f, "eta_sq"].between(0, 1).all()
+        assert "eta_sq" not in seg.columns
 
     def test_only_quantified_segments_report_pas(self, results):
         # multi_edge sits on its segment's 5' edge; single_a was combined
