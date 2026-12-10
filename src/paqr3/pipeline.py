@@ -124,8 +124,11 @@ def _write_bigwig(
     prev_max_end = df.groupby("chrom")["end"].cummax().groupby(
         df["chrom"]
     ).shift()
+    # Every chrom is in chrom_sizes (filtered above); the cast keeps the
+    # sizes integer when df is empty, where map() may keep the str dtype.
+    chrom_end = df["chrom"].map(chrom_sizes).astype("int64")
     keep = (prev_max_end.isna() | (df["start"] >= prev_max_end)) & (
-        df["end"] <= df["chrom"].map(chrom_sizes)
+        df["end"] <= chrom_end
     )
     if not keep.all():
         logger.warning(
