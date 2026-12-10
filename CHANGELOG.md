@@ -19,19 +19,16 @@ First public release.
   vs `1`); a warning if some segment chromosomes are missing from a BigWig.
 - PAS atlases may be gzip-compressed; leading `#`, `track` and `browser`
   lines are skipped.
-- `--posterior-blend rpm|usage` (see Changed).
 - The debug JSON reports the F of the pattern used (`selected_f_stat`)
   besides those of every evaluated pattern.
 - `CITATION.cff` and this changelog.
 
 ### Changed
 
-- The posterior blends within-segment usages by default
-  (`--posterior-blend usage`): `posterior_usage = w · observed_usage +
-  (1 − w) · atlas_usage`, so the weight of the data no longer depends on the
-  gene's expression; `posterior_rpm` is the segment's observed RPM split by
-  the posterior usage. `--posterior-blend rpm` keeps the previous RPM-scale
-  blend.
+- The posterior blends within-segment usages instead of RPMs:
+  `posterior_usage = w · observed_usage + (1 − w) · atlas_usage`, so the
+  weight of the data no longer depends on the gene's expression;
+  `posterior_rpm` is the segment's observed RPM split by the posterior usage.
 - `--posterior-usage-weight` (`w`) defaults to 0.5 and must lie in [0, 1].
 - `--f-stat-threshold` accepts floating-point values.
 - Output columns: the segments TSV uses `chr` and `pas_id` (was `chrom`,

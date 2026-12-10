@@ -209,7 +209,6 @@ class PAQR3:
         f_stat_threshold: float = 100.0,
         posterior_usage_weight: float = 0.5,
         pas_cluster_distance: int = 250,
-        posterior_blend: str = "usage",
         n_threads: int = 1,
         emit: list[str] | None = None,
         chr_sizes_file: str | None = None,
@@ -225,7 +224,6 @@ class PAQR3:
         self.f_stat_threshold = f_stat_threshold
         self.posterior_usage_weight = posterior_usage_weight
         self.pas_cluster_distance = pas_cluster_distance
-        self.posterior_blend = posterior_blend
         self.n_threads = n_threads
         self.emit = emit
         self.chr_sizes_file = chr_sizes_file
@@ -444,9 +442,7 @@ class PAQR3:
             ", ".join(f"{k}={v}" for k, v in counts.items()),
         )
 
-        cpu = CalculatePosteriorUsage(
-            weight=self.posterior_usage_weight, blend=self.posterior_blend
-        )
+        cpu = CalculatePosteriorUsage(weight=self.posterior_usage_weight)
         posterior_df = cpu.compute(usage_df)
 
         # _segment_results.tsv (coordinates: min start / max end over

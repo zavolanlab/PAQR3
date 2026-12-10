@@ -167,21 +167,9 @@ def _add_quant_args(p: argparse.ArgumentParser) -> None:
         default=0.5,
         help=(
             "Weight w of the observed (coverage-derived) data in the "
-            "posterior, between 0 (atlas only) and 1 (data only); see "
-            "--posterior-blend (default: 0.5)."
-        ),
-    )
-    p.add_argument(
-        "--posterior-blend",
-        "-pb",
-        choices=["rpm", "usage"],
-        default="usage",
-        help=(
-            "Scale of the posterior blend. rpm: posterior_rpm = w * "
-            "observed_rpm + (1 - w) * atlas_rpm, normalised per segment "
-            "(the data weigh more in highly expressed genes). usage: "
-            "posterior_usage = w * observed_usage + (1 - w) * atlas_usage, "
-            "the same weight in every segment (default: usage)."
+            "posterior usage, between 0 (atlas only) and 1 (data only): "
+            "posterior_usage = w * observed_usage + (1 - w) * atlas_usage "
+            "within each segment (default: 0.5)."
         ),
     )
     p.add_argument(
@@ -277,7 +265,6 @@ def _run_quant(args: argparse.Namespace) -> None:
         f_stat_threshold=args.f_stat_threshold,
         posterior_usage_weight=args.posterior_usage_weight,
         pas_cluster_distance=args.cluster_distance,
-        posterior_blend=args.posterior_blend,
         n_threads=args.threads,
         emit=args.emit,
         chr_sizes_file=args.chr_sizes,
@@ -305,7 +292,6 @@ def _run_full(args: argparse.Namespace) -> None:
         f_stat_threshold=args.f_stat_threshold,
         posterior_usage_weight=args.posterior_usage_weight,
         pas_cluster_distance=args.cluster_distance,
-        posterior_blend=args.posterior_blend,
         n_threads=args.threads,
         emit=args.emit,
         chr_sizes_file=args.chr_sizes,

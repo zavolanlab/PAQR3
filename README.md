@@ -102,21 +102,11 @@ p-value.
 **3. Posterior usage.** The atlas expresses PAS expression in RPM. To combine
 the two, PAQR3 converts the drops of all quantified PAS of a sample into RPM
 and blends them with the atlas (w = `--posterior-usage-weight`, default 0.5).
-By default (`--posterior-blend usage`) the within-segment shares are blended,
-with the same weight in every segment:
+The within-segment shares are blended, with the same weight in every segment:
 
     observed_rpm    = drop / sum of the drops of all quantified PAS × 10^6
     posterior_usage = w · observed_usage + (1 − w) · atlas_usage
     posterior_rpm   = posterior_usage × sum of observed_rpm in the segment
-
-With `--posterior-blend rpm` (the behaviour before this option existed) the
-RPMs are blended instead:
-
-    posterior_rpm   = w · observed_rpm + (1 − w) · atlas_rpm
-    posterior_usage = posterior_rpm / sum of posterior_rpm in the segment
-
-Because `observed_rpm` grows with the gene's expression and `atlas_rpm` does
-not, the data then weigh more in highly expressed genes.
 
 ## Outputs
 
@@ -189,7 +179,6 @@ Each usage column sums to 1 per segment.
 | `-mpc`, `--max-pas-count` | 10 | maximum PAS clusters per segment |
 | `-fst`, `--f-stat-threshold` | 100 | minimum F for a usage pattern |
 | `-puw`, `--posterior-usage-weight` | 0.5 | weight of the data vs. the atlas, 0–1 |
-| `-pb`, `--posterior-blend` | usage | blend RPMs (`rpm`) or within-segment usages (`usage`); see Method |
 | `-t`, `--threads` | 1 | threads/processes for coverage reading and testing |
 
 ## Citation
