@@ -5,24 +5,8 @@ import logging
 import sys
 from pathlib import Path
 
-from paqr3.paqr3 import PAQR3
+from paqr3.pipeline import PAQR3
 from paqr3.version import __version__
-
-logging.basicConfig(
-    format="[{asctime}] {message}",
-    style="{",
-    datefmt="%Y-%m-%d %H:%M:%S",
-    level=logging.INFO,
-)
-logging.getLogger().handlers.clear()
-_handler = logging.StreamHandler()
-_handler.setFormatter(
-    logging.Formatter(
-        "[{asctime}] {message}", style="{", datefmt="%Y-%m-%d %H:%M:%S"
-    )
-)
-logging.getLogger().addHandler(_handler)
-logging.getLogger().setLevel(logging.INFO)
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +15,14 @@ def _require_file(path: str, flag: str) -> None:
     if not Path(path).is_file():
         print(f"Error: {flag} file not found: {path}", file=sys.stderr)
         sys.exit(1)
+
+
+def _unit_interval(value: str) -> float:
+    """argparse type: a float in [0, 1]."""
+    x = float(value)
+    if not 0.0 <= x <= 1.0:
+        raise argparse.ArgumentTypeError(f"must be between 0 and 1, got {value}")
+    return x
 
 
 # ---------------------------------------------------------------------------
@@ -63,33 +55,41 @@ def _add_common_args(p: argparse.ArgumentParser) -> None:
         default="INFO",
         help="Log verbosity level (default: INFO).",
     )
+
+
+_DEBUG_BEDS = "debug BED files of genes, segments, subsegments and PAS"
+_DEBUG_QUANT = "all BigWigs and a per-segment debug JSON"
+
+
+def _add_emit_arg(
+    p: argparse.ArgumentParser, choices: list[str], debug_help: str
+) -> None:
+    """Add --emit, restricted to the modes meaningful for the command.
+
+    Args:
+        p: Sub-command parser.
+        choices: Allowed emit modes.
+        debug_help: What 'debug' writes for this sub-command.
+    """
+    descriptions = {
+        "mean_cov": "'mean_cov' → mean_cov BigWigs (per subsegment)",
+        "observed": "'observed' → observed_usage + observed_rpm BigWigs",
+        "posterior": "'posterior' → posterior_usage + posterior_rpm BigWigs",
+        "atlas": "'atlas' → atlas_usage + atlas_rpm BigWigs",
+        "all": "'all' → all four BigWig groups",
+        "debug": f"'debug' → {debug_help}",
+    }
     p.add_argument(
         "--emit",
         "-e",
         nargs="+",
-        choices=_EMIT_CHOICES,
+        choices=choices,
         default=None,
         metavar="MODE",
         help=(
-            "Additional outputs to emit.  Choices: "
-            + ", ".join(_EMIT_CHOICES)
-            + ".  'observed' → observed_usage.bw + observed_rpm.bw;"
-            " 'posterior' → posterior_rpm.bw + posterior_usage.bw;"
-            " 'atlas' → atlas_rpm.bw + atlas_usage.bw;"
-            " 'mean_cov' → mean_cov.bw (subsegment-level);"
-            " 'all' → all four BigWig groups;"
-            " 'debug' → all BigWigs + JSON + debug BEDs."
-            " Default: none (only the three results TSVs are written)."
-        ),
-    )
-    p.add_argument(
-        "--gzip",
-        "-g",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help=(
-            "Gzip-compress output TSV files (default: true). "
-            "Use --no-gzip to write plain TSVs."
+            "Additional outputs to write: "
+            + "; ".join(descriptions[c] for c in choices)
+            + ". Default: none."
         ),
     )
 
@@ -114,13 +114,6 @@ def _add_segment_args(p: argparse.ArgumentParser) -> None:
         type=int,
         default=200,
         help="Bases to extend terminal exons downstream (default: 200).",
-    )
-    p.add_argument(
-        "--merge-distance",
-        "-md",
-        type=int,
-        default=5,
-        help="Merge PAS sites within this distance in bp (default: 5; 0 to disable).",
     )
 
 
@@ -152,21 +145,32 @@ def _add_quant_args(p: argparse.ArgumentParser) -> None:
         "-mpc",
         type=int,
         default=10,
-        help="Skip segments with more PAS than this (default: 10).",
+        help=(
+            "Skip segments with more PAS clusters (see --cluster-distance) "
+            "than this (default: 10)."
+        ),
     )
     p.add_argument(
         "--f-stat-threshold",
         "-fst",
-        type=int,
-        default=100,
-        help="F-statistic threshold for PAS usage (default: 100).",
+        type=float,
+        default=100.0,
+        help=(
+            "Minimum F-statistic of a PAS usage pattern for a multi-PAS "
+            "segment to be quantified (default: 100)."
+        ),
     )
     p.add_argument(
         "--posterior-usage-weight",
         "-puw",
-        type=float,
-        default=0.1,
-        help="Weight for observed RPM in posterior blending (default: 0.1).",
+        type=_unit_interval,
+        default=0.5,
+        help=(
+            "Weight w of the observed (coverage-derived) data in the "
+            "posterior usage, between 0 (atlas only) and 1 (data only): "
+            "posterior_usage = w * observed_usage + (1 - w) * atlas_usage "
+            "within each segment (default: 0.5)."
+        ),
     )
     p.add_argument(
         "--cluster-distance",
@@ -177,6 +181,16 @@ def _add_quant_args(p: argparse.ArgumentParser) -> None:
             "Maximum centre-to-centre distance (bp) to merge consecutive "
             "PAS into one cluster for ANOVA. 0 disables clustering "
             "(default: 250)."
+        ),
+    )
+    p.add_argument(
+        "--gzip",
+        "-g",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Gzip-compress the results TSVs (default: true). "
+            "Use --no-gzip to write plain TSVs."
         ),
     )
     p.add_argument(
@@ -192,8 +206,7 @@ def _add_quant_args(p: argparse.ArgumentParser) -> None:
         default=None,
         help=(
             "Path to a two-column chromosome-sizes file (chrom TAB size). "
-            "Required when any BigWig emit mode is requested "
-            "(final, mean_cov, rna_u, obs_rpm, post_rpm, all, debug)."
+            "Required with --emit (every emit mode writes BigWigs)."
         ),
     )
 
@@ -203,25 +216,13 @@ def _add_quant_args(p: argparse.ArgumentParser) -> None:
 # ---------------------------------------------------------------------------
 
 
-_BW_EMIT_TOKENS = frozenset(
-    {"mean_cov", "observed", "posterior", "atlas", "all", "debug"}
-)
-
-
-def _set_verbosity(args: argparse.Namespace) -> None:
-    """Apply the --verbosity choice to the root logger."""
-    level = logging.DEBUG if args.verbosity == "DEBUG" else logging.INFO
-    logging.getLogger().setLevel(level)
-
-
 def _require_chr_sizes(args: argparse.Namespace) -> None:
-    """Exit with an error if BigWig modes are requested without --chr-sizes."""
-    emit = set(args.emit or [])
-    if emit & _BW_EMIT_TOKENS:
+    """Exit with an error if --emit is used without --chr-sizes."""
+    if args.emit:
         if not args.chr_sizes:
             print(
-                "Error: --chr-sizes is required when BigWig emit modes "
-                f"are requested ({', '.join(sorted(emit & _BW_EMIT_TOKENS))}).",
+                "Error: --chr-sizes is required with --emit "
+                f"({', '.join(sorted(set(args.emit)))}).",
                 file=sys.stderr,
             )
             sys.exit(1)
@@ -230,7 +231,6 @@ def _require_chr_sizes(args: argparse.Namespace) -> None:
 
 def _run_segment(args: argparse.Namespace) -> None:
     """Handle the segment sub-command."""
-    _set_verbosity(args)
     _require_file(args.annotation, "--annotation")
     _require_file(args.pas_atlas, "--pas-atlas")
     logger.info("Starting PAQR3 segmentation...")
@@ -241,17 +241,14 @@ def _run_segment(args: argparse.Namespace) -> None:
         coverage_bw_neg="",
         output_dir=args.output_dir,
         downstream_exon_extension=args.downstream_exon_extension,
-        merge_distance=args.merge_distance,
         max_pas_count=0,
         emit=args.emit,
-        use_gzip=args.gzip,
     )
     paqr3.run_segment()
 
 
 def _run_quant(args: argparse.Namespace) -> None:
     """Handle the quant sub-command."""
-    _set_verbosity(args)
     _require_chr_sizes(args)
     _require_file(args.segments_tsv, "--segments-tsv")
     _require_file(args.coverage_pos, "--coverage-pos")
@@ -264,7 +261,6 @@ def _run_quant(args: argparse.Namespace) -> None:
         coverage_bw_neg=args.coverage_neg,
         output_dir=args.output_dir,
         downstream_exon_extension=0,
-        merge_distance=0,
         max_pas_count=args.max_pas_count,
         f_stat_threshold=args.f_stat_threshold,
         posterior_usage_weight=args.posterior_usage_weight,
@@ -279,7 +275,6 @@ def _run_quant(args: argparse.Namespace) -> None:
 
 def _run_full(args: argparse.Namespace) -> None:
     """Handle the full sub-command."""
-    _set_verbosity(args)
     _require_chr_sizes(args)
     _require_file(args.annotation, "--annotation")
     _require_file(args.pas_atlas, "--pas-atlas")
@@ -293,7 +288,6 @@ def _run_full(args: argparse.Namespace) -> None:
         coverage_bw_neg=args.coverage_neg,
         output_dir=args.output_dir,
         downstream_exon_extension=args.downstream_exon_extension,
-        merge_distance=args.merge_distance,
         max_pas_count=args.max_pas_count,
         f_stat_threshold=args.f_stat_threshold,
         posterior_usage_weight=args.posterior_usage_weight,
@@ -325,7 +319,7 @@ def main() -> None:
         action="version",
         version=(
             f"PAQR3 v{__version__}, "
-            "(c) 2025 by Zavolab (zavolab-biozentrum@unibas.ch)"
+            "(c) 2026 Zavolan Lab (zavolab-biozentrum@unibas.ch)"
         ),
     )
 
@@ -337,12 +331,14 @@ def main() -> None:
         "segment",
         help="Run annotation-based segmentation only.",
         description=(
-            "Parse a GTF annotation, extend terminal exons, merge PAS "
-            "sites and build sub-segments.  Produces a segments TSV "
-            "(plus a debug BED when --emit debug is set)."
+            "Parse a GTF annotation, extend terminal exons, split genes "
+            "into segments and sub-segments at atlas PAS.  Produces a "
+            "segments TSV "
+            "(plus debug BEDs when --emit debug is set)."
         ),
     )
     _add_common_args(p_seg)
+    _add_emit_arg(p_seg, ["debug"], _DEBUG_BEDS)
     _add_segment_args(p_seg)
     p_seg.set_defaults(func=_run_segment)
 
@@ -353,10 +349,11 @@ def main() -> None:
         description=(
             "Read a segments TSV produced by 'paqr3 segment', compute "
             "coverage metrics, evaluate PAS usage models and output "
-            "posterior usage and gene-level summaries."
+            "posterior usage."
         ),
     )
     _add_common_args(p_quant)
+    _add_emit_arg(p_quant, _EMIT_CHOICES, _DEBUG_QUANT)
     p_quant.add_argument(
         "--segments-tsv",
         "-s",
@@ -377,13 +374,16 @@ def main() -> None:
         ),
     )
     _add_common_args(p_full)
+    _add_emit_arg(p_full, _EMIT_CHOICES, f"{_DEBUG_BEDS}, {_DEBUG_QUANT}")
     _add_segment_args(p_full)
     _add_quant_args(p_full)
     p_full.set_defaults(func=_run_full)
 
     args = parser.parse_args()
+    logging.basicConfig(
+        format="[{asctime}] {message}", style="{", datefmt="%Y-%m-%d %H:%M:%S"
+    )
+    logging.getLogger().setLevel(
+        logging.DEBUG if args.verbosity == "DEBUG" else logging.INFO
+    )
     args.func(args)
-
-
-if __name__ == "__main__":
-    main()

@@ -1,127 +1,195 @@
-# PAQR3: Poly(A) site Quantification on RNA-Seq data
+# PAQR3: poly(A) site usage from RNA-Seq
 
 [![license][badge-license]][badge-url-license]
 
-PAQR3 is a command-line tool for quantifying poly(A) sites from standard RNA-Seq data. 
-It processes annotation files (GTF), PAS atlases (BED), and coverage data (BED) to identify and quantify poly(A) sites associated with genomic segments.
+PAQR3 quantifies the relative usage of poly(A) sites (PAS) from standard,
+strand-specific RNA-Seq coverage. Alternative polyadenylation shows up in
+coverage as a drop at each used PAS. PAQR3 locates PAS from an atlas such as
+[PolyASite](https://polyasite.unibas.ch), finds the coverage drops that are
+supported by the data, and reports each PAS's share of its segment and of
+its gene. The observed signal is combined with the atlas expression as a
+prior.
 
 ## Installation
 
-### Using conda (recommended)
+```bash
+conda install -c conda-forge -c bioconda paqr3
+```
+
+From source:
 
 ```bash
-conda env create -f install/environment.yml
+git clone https://github.com/zavolanlab/PAQR3.git
+cd PAQR3/install
+conda env create -f environment.yml   # environment-dev.yml adds the test tools
 conda activate paqr3
 ```
 
-This will install PAQR3 and its dependencies.
+## Quick start
 
+Segmentation depends only on the annotation and the atlas. Run it once, then
+quantify each sample against the same segments:
 
-## Usage
+```bash
+paqr3 segment -a annotation.gtf -pa atlas.bed -o segments/
 
-PAQR3 exposes three sub-commands with higly customizable parameters.
-
-### `paqr3 segment` — segmentation only
-
-Parses the GTF annotation, extends terminal exons, merges nearby PAS sites, and writes a segments TSV used as input for `paqr3 quant`.
-
-```
-paqr3 segment \
-  --annotation/-a                   GTF annotation file (required) \
-  --pas-atlas/-pa                   PAS atlas BED file (required) \
-  --output-dir/-o                   Output directory (required) \
-  --downstream-exon-extension/-de   Bases to extend terminal exons (default: 200) \
-  --merge-distance/-md              Merge PAS within this distance in bp (default: 5) \
-  --emit/-e                         Additional outputs (see below) \
-  --gzip/-g / --no-gzip             Gzip-compress TSV outputs (default: true) \
-  --verbosity/-v                    Log level: INFO or DEBUG (default: INFO)
+paqr3 quant -s segments/output_segments.tsv \
+    -c-pos sample1.plus.bw -c-neg sample1.minus.bw -o results/ -t 8
 ```
 
-### `paqr3 quant` — quantification from an existing segments TSV
+`paqr3 full` runs both steps in one go and gives identical results. Run
+`paqr3 <command> --help` for all options.
 
-```
-paqr3 quant \
-  --segments-tsv/-s                 Segments TSV from paqr3 segment (required) \
-  --coverage-pos/-c-pos             Positive-strand coverage BigWig (required) \
-  --coverage-neg/-c-neg             Negative-strand coverage BigWig (required) \
-  --output-dir/-o                   Output directory (required) \
-  --sample-id/-sid                  Sample name prefix (default: BigWig filename stem) \
-  --max-pas-count/-mpc              Skip segments with more PAS than this (default: 10) \
-  --f-stat-threshold/-fst           F-statistic threshold for PAS usage (default: 100) \
-  --posterior-usage-weight/-puw     Weight for observed RPM in posterior blend (default: 0.1) \
-  --bam/-b                          BAM file for expression rank statistics (optional) \
-  --threads/-t                      Threads for BigWig reading and F-stat workers (default: 1) \
-  --chr-sizes/-cs                   Chromosome-sizes file (required when any BigWig emit mode is set) \
-  --emit/-e                         Additional outputs (see below) \
-  --gzip/-g / --no-gzip             Gzip-compress TSV outputs (default: true) \
-  --verbosity/-v                    Log level: INFO or DEBUG (default: INFO)
-```
+## Inputs
 
-### `paqr3 full` — segmentation and quantification end-to-end
-
-Accepts all arguments from both `segment` and `quant` (except `--segments-tsv`).
-
-```
-paqr3 full \
-  --annotation/-a  --pas-atlas/-pa \
-  --coverage-pos/-c-pos  --coverage-neg/-c-neg \
-  --output-dir/-o  [all other quant/segment options]
-```
-
-### `--emit` modes
-
-The `--emit` flag controls which additional outputs are written. Multiple modes can be combined.
-
-| Token | Files written |
+| Input | Format |
 |---|---|
-| `mean_cov` | `{sample}_mean_cov.bw` — mean coverage per subsegment |
-| `observed` | `{sample}_observed_usage.bw` + `{sample}_observed_rpm.bw` |
-| `posterior` | `{sample}_posterior_rpm.bw` + `{sample}_posterior_usage.bw` |
-| `atlas` | `{sample}_atlas_rpm.bw` + `{sample}_atlas_usage.bw` |
-| `all` | All four BigWig groups above |
-| `debug` | All BigWigs + debug JSON + four debug BED files |
+| Annotation (`-a`) | GTF with `gene`, `transcript` and `exon` features carrying `gene_id` and `transcript_id`. |
+| PAS atlas (`-pa`) | BED6, optionally gzipped: column 4 is the PAS ID, column 5 the PAS expression in RPM (e.g. PolyASite), column 6 the strand. |
+| Coverage (`-c-pos`, `-c-neg`) | Two BigWigs with per-base coverage of reads from transcripts on the `+` and `−` strand. For dUTP (reverse-stranded) libraries, deepTools `bamCoverage --binSize 1 --filterRNAstrand forward` / `reverse` produces them. |
+| Chromosome sizes (`-cs`) | `chrom<TAB>size`; only needed with `--emit`. |
 
-BigWig emission requires `--chr-sizes`.
+All inputs must use the same chromosome names (`chr1` vs `1`). PAQR3 stops if
+the annotation and the atlas, or the segments and a BigWig, share no
+chromosome, and warns if some are missing from a BigWig.
 
-## Output files
+On the human genome (GENCODE, PolyASite 3.0), `segment` takes about 2 min and
+`quant` about 15 s per sample with 8 threads and under 1 GB of memory.
 
-### `paqr3 segment`
+## Method
 
-Outputs are written directly to `--output-dir`:
+**1. Segments.** Each gene's exons and introns, with terminal exons extended
+200 bp downstream (`-de`; never into the next gene on the same strand), are
+cut into non-overlapping segments of four types:
 
-| File | Description |
+| Type | ID letter | Segment |
+|---|---|---|
+| `TE` | `T` | the gene's terminal exon region: from the 5' edge of the terminal exon(s) with the most downstream 3' end to the end of the gene. One per gene, never split. |
+| `EX` | `E` | exonic in every transcript that overlaps it |
+| `IN` | `I` | intronic in every transcript that overlaps it |
+| `AL` | `A` | exonic in some transcripts and intronic in others (e.g. alternative last exons, retained introns) |
+
+The PAS inside a segment cut it into **sub-segments**: each sub-segment is the
+stretch upstream of one PAS, and the trailing sub-segment (`pas_id` `.`) lies
+downstream of the last one. Segments without PAS are not quantified, nor are
+PAS on a segment's 5' edge, which have no upstream sub-segment. Atlas entries
+that overlap or touch are combined into one PAS with their RPMs summed.
+
+```
+5' ── sub-segment 001 ──▼ PAS 1 ── sub-segment 002 ──▼ PAS 2 ── trailing ── 3'
+      ███████████████████            ████████████              ███
+```
+
+**2. Observed usage.** PAQR3 asks after which PAS coverage drops. Each
+*pattern* is a choice of PAS at which coverage drops; the PAS split the
+segment's per-base coverage into consecutive groups. A pattern is kept if the
+group means never increase in the 5'→3' direction and a one-way ANOVA over the
+groups gives F ≥ `--f-stat-threshold` (default 100). The kept patterns are
+combined, from the highest F down, as long as the combination stays monotone.
+The drop at a selected PAS is the mean coverage of the group ending at it
+minus that of the next group:
+
+    observed_usage = drop / sum of the drops in the segment
+
+PAS whose centres lie within `--cluster-distance` bp (default 250) of each
+other are too close to separate by coverage; they are tested as one unit, and
+the unit's drop is split among them in proportion to their atlas RPM. A
+segment with a single PAS skips the F-test: its usage is 1 if the coverage
+upstream of the PAS exceeds that downstream of it. Because coverage values of
+neighbouring bases are not independent, F serves as a threshold, not as a
+p-value.
+
+**3. Posterior usage.** The atlas expresses PAS expression in RPM. To combine
+the two, PAQR3 converts the drops of all quantified PAS of a sample into RPM
+and blends them with the atlas (w = `--posterior-usage-weight`, default 0.5).
+The within-segment shares are blended, with the same weight in every segment:
+
+    observed_rpm    = drop / sum of the drops of all quantified PAS × 10^6
+    posterior_usage = w · observed_usage + (1 − w) · atlas_usage
+    posterior_rpm   = posterior_usage × sum of observed_rpm in the segment
+
+## Outputs
+
+`paqr3 segment` writes `output_segments.tsv`, the input of `paqr3 quant`.
+`paqr3 quant` and `paqr3 full` write to `<output-dir>/<sample>_results/`. The
+sample name defaults to the BigWig file name up to its first `.` (both files
+must agree) and is set with `-sid`. Tables are gzipped unless `--no-gzip` is
+given. Coordinates are 0-based, half-open (as in BED).
+
+**`<sample>_segment_results.tsv.gz`**: one row per segment with PAS.
+
+| Column | Meaning |
 |---|---|
-| `output_segments.tsv` | One row per sub-segment; input for `paqr3 quant`. Columns: `chrom`, `start`, `end`, `subsegment_id`, `strand`, `overlapping_pas_id` (rep CS string or `.`), `atlas_rpm`, `pas_start`, `pas_end` (merged PAS cluster boundaries). |
-| `output_segments_debug_{genes,segments,subsegments,pas}.bed` | Four headerless BED files (chrom, start, end, id, strand) — written only when `--emit debug` is set. |
+| `chr`, `start`, `end`, `strand` | extent of the segment's sub-segments |
+| `segment_id` | `<gene_id>:<type letter><number>`, numbered 5'→3' per type |
+| `n_pas` | number of PAS in the segment |
+| `status` | see below |
+| `f_stat` | F of the best kept pattern; empty for single-PAS segments and segments that are not quantified |
+| `sum_drop_cov` | sum of the coverage drops; empty if not quantified |
 
-### `paqr3 quant` / `paqr3 full`
-
-Outputs are written to `{output-dir}/{sample}_results/`:
-
-| File | Description |
+| `status` | Meaning |
 |---|---|
-| `{sample}_segment_results.tsv[.gz]` | One row per evaluated segment. Columns: `chr`, `start`, `end`, `strand`, `segment_id`, `rna_sum_drop_cov`, `f_stat`, `p_value`. |
-| `{sample}_subsegment_results.tsv[.gz]` | One row per subsegment (including trailing). Columns: `chr`, `start`, `end`, `strand`, `subsegment_id`, `pas_id`, `mean_cov`, `atlas_rpm`, `observed_rpm`, `posterior_rpm`. |
-| `{sample}_pas_results.tsv[.gz]` | One row per PAS. Columns: `chr`, `start`, `end`, `strand`, `pas_id`, `subsegment_id`, `atlas_usage`, `observed_usage`, `posterior_usage`, `gene_level_usage`. |
-| `{sample}_mean_cov.bw` | Mean RNA-seq coverage per subsegment. Written when `--emit mean_cov`, `all`, or `debug`. |
-| `{sample}_observed_usage.bw` | F-stat derived PAS usage fraction, at PAS cluster coordinates. |
-| `{sample}_observed_rpm.bw` | Observed coverage-drop RPM per PAS. |
-| `{sample}_posterior_rpm.bw` | Posterior blended RPM per PAS. |
-| `{sample}_posterior_usage.bw` | Posterior relative usage per PAS (normalised within segment). |
-| `{sample}_atlas_rpm.bw` | Atlas RPM per PAS. |
-| `{sample}_atlas_usage.bw` | Atlas relative usage per PAS (normalised within segment). |
-| `{sample}_debug.json` | Per-segment pattern evaluation dump. Written when `--emit debug`. |
-| `{sample}_debug_{genes,segments,subsegments,pas}.bed` | Debug BED files. Written when `--emit debug`. |
+| `quantified` | a usage pattern was found; the segment's PAS are in the PAS table |
+| `no_drop` | coverage does not drop after the PAS |
+| `below_f_threshold` | no pattern reaches `--f-stat-threshold` |
+| `too_many_pas` | more PAS clusters than `--max-pas-count` (default 10) |
+| `zero_coverage` | no coverage in the segment |
 
-`{sample}` defaults to the stem of the positive-strand BigWig filename (everything before the first `.`) and can be overridden with `--sample-id`.  The `.gz` suffix appears when `--gzip` is active (default).
+**`<sample>_subsegment_results.tsv.gz`**: one row per sub-segment.
 
-## Contributing
+| Column | Meaning |
+|---|---|
+| `chr`, `start`, `end`, `strand` | sub-segment coordinates |
+| `subsegment_id` | `<segment_id>:<number>`, numbered 5'→3' |
+| `pas_id` | the PAS at the sub-segment's 3' end; `.` for the trailing sub-segment |
+| `mean_cov` | mean per-base coverage |
+| `atlas_rpm` | atlas expression of the PAS |
+| `observed_rpm`, `posterior_rpm` | see Method; empty if the segment is not quantified |
 
-Contributions are welcome! Please see the contributing guidelines for more information.
+**`<sample>_pas_results.tsv.gz`**: one row per PAS of a quantified segment.
+
+| Column | Meaning |
+|---|---|
+| `chr`, `start`, `end`, `strand` | PAS coordinates (from the atlas) |
+| `pas_id`, `subsegment_id` | PAS ID and the sub-segment upstream of it |
+| `observed_usage` | share of the segment's coverage drop |
+| `atlas_usage` | share of the segment's atlas RPM |
+| `posterior_usage` | posterior usage within the segment (see Method) |
+
+Each usage column sums to 1 per segment.
+
+**Optional BigWigs** (`--emit`, requires `-cs`), one per strand
+(`<sample>_<value>.pos.bw` / `.neg.bw`):
+
+| `--emit` | Values |
+|---|---|
+| `mean_cov` | `mean_cov` over each sub-segment |
+| `observed` | `observed_usage`, `observed_rpm` at each PAS |
+| `posterior` | `posterior_usage`, `posterior_rpm` at each PAS |
+| `atlas` | `atlas_usage`, `atlas_rpm` at each PAS |
+| `all` | all of the above |
+| `debug` | all BigWigs and a per-segment JSON of the evaluated patterns; `segment` and `full` also write BED files of genes, segments, sub-segments and PAS (`segment` accepts only this mode) |
+
+## Main options
+
+| Option | Default | |
+|---|---|---|
+| `-de`, `--downstream-exon-extension` | 200 | bp added downstream of terminal exons |
+| `-cd`, `--cluster-distance` | 250 | PAS closer than this are tested as one unit (0: off) |
+| `-mpc`, `--max-pas-count` | 10 | maximum PAS clusters per segment |
+| `-fst`, `--f-stat-threshold` | 100 | minimum F for a usage pattern |
+| `-puw`, `--posterior-usage-weight` | 0.5 | weight of the data vs. the atlas, 0–1 |
+| `-t`, `--threads` | 1 | threads/processes for coverage reading and testing |
+
+## Citation
+
+If you use PAQR3, please cite it as given in [CITATION.cff](CITATION.cff)
+(GitHub: "Cite this repository"). Changes between versions are listed in
+[CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
-GNU General Public License v2.0
+MIT License, see [LICENSE](LICENSE).
 
-[badge-license]: <https://img.shields.io/badge/License-GPL_v2-blue.svg>
-[badge-url-license]: <https://www.gnu.org/licenses/old-licenses/gpl-2.0.en.html>
+[badge-license]: <https://img.shields.io/badge/License-MIT-blue.svg>
+[badge-url-license]: <LICENSE>

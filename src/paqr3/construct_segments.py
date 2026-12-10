@@ -1,0 +1,968 @@
+"""Construct genomic segments and sub-segments for PAQR3 analysis."""
+
+import bisect
+import gzip
+import logging
+from collections import defaultdict
+
+import pandas as pd  # type: ignore
+from gtfparse import read_gtf  # type: ignore
+from intervaltree import Interval, IntervalTree  # type: ignore
+
+from paqr3.models import Gene, Region, Transcript
+
+logger = logging.getLogger(__name__)
+# gtfparse logs every attribute-parsing chunk at INFO; keep only warnings.
+logging.getLogger("gtfparse").setLevel(logging.WARNING)
+
+# PAS atlas BED columns used: chrom, start, end, name, score (= RPM),
+# strand (BED columns 1-6).
+_ATLAS_COLUMNS: list[str] = ["chrom", "start", "end", "name", "rpm", "strand"]
+
+# Maps segment_origin values to single-letter type prefixes used in IDs.
+# "EX" -> regular exon, "IN" -> intron, "TE" -> the gene's single terminal-
+# exon anchor, "AL" -> alternative (exonic in some transcripts, intronic
+# in others, excluding the TE anchor itself).
+_ORIGIN_TO_PREFIX: dict[str, str] = {
+    "EX": "E", "IN": "I", "TE": "T", "AL": "A",
+}
+
+# Columns excluded when building GTF attribute dicts.
+_GENE_SKIP_COLS: frozenset[str] = frozenset(
+    {"seqname", "source", "feature", "start", "end", "score", "strand"}
+)
+_TX_SKIP_COLS: frozenset[str] = _GENE_SKIP_COLS | {"gene_id"}
+_EXON_SKIP_COLS: frozenset[str] = _TX_SKIP_COLS | {"transcript_id"}
+
+
+def _read_pas_atlas(path: str) -> pd.DataFrame:
+    """Read a PAS atlas BED file.
+
+    Uses BED columns 1-6 (chrom, start, end, name, score = RPM, strand);
+    leading "#", "track" and "browser" header lines are skipped; the file
+    may be gzip-compressed (".gz"). A missing or
+    non-numeric score counts as RPM 0, a missing name as ".", a missing
+    strand as ".".
+
+    Args:
+        path: Path to the BED file.
+
+    Returns:
+        DataFrame with columns _ATLAS_COLUMNS.
+    """
+    opener = gzip.open if path.endswith(".gz") else open
+    n_header = 0
+    with opener(path, "rt") as fh:
+        for line in fh:
+            if not line.startswith(("#", "track", "browser")):
+                break
+            n_header += 1
+    df = pd.read_csv(
+        path,
+        sep="\t",
+        header=None,
+        skiprows=n_header,
+        dtype=str,
+        keep_default_na=False,
+    )
+    df = df.reindex(columns=range(6))
+    df.columns = _ATLAS_COLUMNS
+    df["start"] = df["start"].astype("int64")
+    df["end"] = df["end"].astype("int64")
+    rpm = pd.to_numeric(df["rpm"], errors="coerce")
+    n_bad = int(rpm.isna().sum())
+    if n_bad:
+        logger.warning(
+            "%d PAS atlas entries have a missing or non-numeric score "
+            "(column 5); their RPM is set to 0.",
+            n_bad,
+        )
+    df["rpm"] = rpm.fillna(0.0)
+    for col in ("name", "strand"):  # absent or empty field -> "."
+        df[col] = df[col].fillna("").replace("", ".")
+    return df.reset_index(drop=True)
+
+
+def _examples(names: set[str], n: int = 3) -> str:
+    """Return up to n sorted names, comma-separated, for messages."""
+    return ", ".join(sorted(names)[:n])
+
+
+# Columns (and dtypes) of the segments TSV written by `paqr3 segment` and
+# read by `paqr3 quant`.  pas_start/pas_end are nullable integers: they
+# are empty on trailing (non-PAS) sub-segments.
+SEGMENTS_TSV_COLUMNS: list[str] = [
+    "chr", "start", "end", "subsegment_id", "strand",
+    "pas_id", "atlas_rpm", "pas_start", "pas_end",
+]
+SEGMENTS_TSV_DTYPES: dict[str, str] = {
+    "chr": "str",
+    "start": "int64",
+    "end": "int64",
+    "subsegment_id": "str",
+    "strand": "str",
+    "pas_id": "str",
+    "atlas_rpm": "float64",
+    "pas_start": "Int64",
+    "pas_end": "Int64",
+}
+
+
+class ConstructSegments:
+    """Build genomic segments and sub-segments from a GTF annotation.
+
+    Parses a GTF into Gene objects, extends terminal exons, splits genes
+    into non-overlapping segments, and intersects with a PAS atlas to
+    define sub-segments.
+
+    Attributes:
+        annotation_file: Path to the GTF annotation file.
+        pas_atlas_file: Path to the PAS atlas BED file.
+        downstream_exon_extension: Bases to extend terminal exons and
+            gene boundaries downstream.
+        genes: Mapping from gene ID to Gene after parsing.
+        pas_df: DataFrame of PAS from process_pas_atlas().
+    """
+
+    def __init__(
+        self,
+        annotation_file: str,
+        pas_atlas_file: str,
+        downstream_exon_extension: int,
+    ) -> None:
+        """Args:
+            annotation_file: Path to the GTF annotation file.
+            pas_atlas_file: Path to the PAS atlas BED file.
+            downstream_exon_extension: Bases to extend terminal exons
+                and gene boundaries in the 3′ direction.
+        """
+        self.annotation_file = annotation_file
+        self.pas_atlas_file = pas_atlas_file
+        self.downstream_exon_extension = downstream_exon_extension
+        self.genes: dict[str, Gene] = {}
+        self.pas_df: pd.DataFrame | None = None
+
+    # ------------------------------------------------------------------
+    # Private helpers
+    # ------------------------------------------------------------------
+
+    # Every gene kept by parse_gtf_to_genes has at least one transcript,
+    # and every transcript at least one exon.
+
+    def _gene_extent(self, gene: Gene) -> tuple[int, int]:
+        """Return (min_start, max_end) across all regions of gene."""
+        regions = [r for t in gene.transcripts.values() for r in t.regions]
+        return min(r.start for r in regions), max(r.end for r in regions)
+
+    def _gene_chrom(self, gene: Gene) -> str:
+        """Return the chromosome of gene (that of its first exon)."""
+        return next(iter(gene.transcripts.values())).regions[0].chrom
+
+    def _gene_strand(self, gene: Gene) -> str:
+        """Return the strand of gene (that of its first transcript)."""
+        return next(iter(gene.transcripts.values())).strand
+
+    def _check_chrom_names(self) -> None:
+        """Fail if the annotation and the PAS atlas share no chromosome.
+
+        Mismatched naming (e.g. "chr1" vs "1") would otherwise silently
+        yield segments without any PAS and an empty segments table.
+
+        Raises:
+            ValueError: If no chromosome occurs in both inputs.
+        """
+        assert self.pas_df is not None
+        gtf_chroms = {self._gene_chrom(g) for g in self.genes.values()}
+        atlas_chroms = set(self.pas_df["chrom"])
+        if gtf_chroms and atlas_chroms and not gtf_chroms & atlas_chroms:
+            raise ValueError(
+                "No chromosome name is shared between the annotation "
+                f"(e.g. {_examples(gtf_chroms)}) and the PAS atlas "
+                f"(e.g. {_examples(atlas_chroms)}). Check the naming "
+                "convention (e.g. 'chr1' vs '1')."
+            )
+
+    # ------------------------------------------------------------------
+    # Pipeline steps
+    # ------------------------------------------------------------------
+
+    def parse_gtf_to_genes(self, gtf_data: pd.DataFrame) -> dict[str, Gene]:
+        """Parse a GTF DataFrame into a gene_id → Gene mapping.
+
+        Processes features in gene → transcript → exon order regardless
+        of file ordering. Transcripts and exons whose parent is missing
+        are ignored; transcripts without exons and genes without
+        transcripts are dropped.
+
+        Args:
+            gtf_data: DataFrame from gtfparse.read_gtf with at minimum
+                seqname, source, feature, start, end, score, strand,
+                gene_id, and transcript_id columns.
+
+        Returns:
+            Dict mapping gene_id to Gene.
+        """
+        feature_groups = {k: v for k, v in gtf_data.groupby("feature")}
+        gene_rows = feature_groups.get("gene", pd.DataFrame())
+        tx_rows = feature_groups.get("transcript", pd.DataFrame())
+        exon_rows = feature_groups.get("exon", pd.DataFrame())
+
+        genes: dict[str, Gene] = {}
+
+        for row in gene_rows.itertuples(index=False):
+            row_dict = row._asdict()
+            gene_id = row_dict["gene_id"]
+            gene_attributes = {
+                k: v for k, v in row_dict.items() if k not in _GENE_SKIP_COLS
+            }
+            genes[gene_id] = Gene(gene_id, attributes=gene_attributes)
+
+        for row in tx_rows.itertuples(index=False):
+            row_dict = row._asdict()
+            gene_id = row_dict["gene_id"]
+            if gene_id not in genes:
+                continue
+            transcript_id = row_dict["transcript_id"]
+            tx_attributes = {
+                k: v for k, v in row_dict.items() if k not in _TX_SKIP_COLS
+            }
+            transcript = Transcript(
+                transcript_id,
+                row_dict["strand"],
+                attributes=tx_attributes,
+            )
+            genes[gene_id].add_transcript(transcript)
+
+        for row in exon_rows.itertuples(index=False):
+            row_dict = row._asdict()
+            gene_id = row_dict["gene_id"]
+            transcript_id = row_dict["transcript_id"]
+            if (
+                gene_id not in genes
+                or transcript_id not in genes[gene_id].transcripts
+            ):
+                continue
+            exon_attributes = {
+                k: v for k, v in row_dict.items() if k not in _EXON_SKIP_COLS
+            }
+            exon = Region(
+                region_type="exon",
+                chrom=row_dict["seqname"],
+                start=row_dict["start"] - 1,
+                end=row_dict["end"],
+                strand=row_dict["strand"],
+                attributes=exon_attributes,
+            )
+            genes[gene_id].transcripts[transcript_id].add_region(exon)
+
+        for gene in genes.values():
+            gene.transcripts = {
+                tid: tx for tid, tx in gene.transcripts.items() if tx.regions
+            }
+        return {gid: g for gid, g in genes.items() if g.transcripts}
+
+    def extend_gene_coordinates(self) -> None:
+        """Extend each gene boundary downstream, capped at the nearest gene.
+
+        Uses bisect for O(n log n) neighbour lookup. Updated start/end
+        values are written into gene.attributes.
+        """
+        sorted_genes = sorted(
+            self.genes.values(),
+            key=lambda g: (self._gene_chrom(g), self._gene_extent(g)[0]),
+        )
+
+        # Build per-(chrom, strand) sorted index once.
+        # Each entry is (gene_start, Gene), sorted by gene_start.
+        chrom_strand_genes: dict[tuple[str, str], list[tuple[int, Gene]]] = (
+            defaultdict(list)
+        )
+        for gene in sorted_genes:
+            key = (self._gene_chrom(gene), self._gene_strand(gene))
+            chrom_strand_genes[key].append((self._gene_extent(gene)[0], gene))
+
+        # Pre-extract plain start lists for bisect (bisect operates on
+        # a sequence of comparable values, not tuples).
+        chrom_strand_starts: dict[tuple[str, str], list[int]] = {
+            key: [s for s, _ in entries]
+            for key, entries in chrom_strand_genes.items()
+        }
+
+        for gene in sorted_genes:
+            gene_strand = self._gene_strand(gene)
+            gene_start, gene_end = self._gene_extent(gene)
+            key = (self._gene_chrom(gene), gene_strand)
+            starts = chrom_strand_starts[key]
+            entries = chrom_strand_genes[key]
+
+            if gene_strand == "+":
+                potential_end = gene_end + self.downstream_exon_extension
+                next_gene_start = potential_end
+                # bisect_left finds the first entry with start >= gene_end,
+                # catching book-ended neighbours (start == gene_end) as well
+                # as strictly downstream ones.
+                idx = bisect.bisect_left(starts, gene_end)
+                if idx < len(entries):
+                    # Half-open coords: ending at the next start book-ends
+                    # it without overlap (as prev_end does on "-").
+                    next_gene_start = min(potential_end, entries[idx][0])
+                # max(gene_end, ...) prevents shrinking a gene that already
+                # reaches or shares the boundary with the next gene.
+                gene_end = max(gene_end, min(potential_end, next_gene_start))
+
+            else:
+                # Never extend past the chromosome start.
+                potential_start = max(
+                    0, gene_start - self.downstream_exon_extension
+                )
+                previous_gene_end = potential_start
+                # bisect_left finds the insertion point for gene_start;
+                # going one back gives the nearest upstream gene.
+                idx = bisect.bisect_left(starts, gene_start) - 1
+                while idx >= 0:
+                    _, prev_gene = entries[idx]
+                    _, prev_end = self._gene_extent(prev_gene)
+                    # <= catches book-ended upstream genes (prev_end == gene_start).
+                    if prev_end <= gene_start:
+                        previous_gene_end = max(potential_start, prev_end)
+                        break
+                    idx -= 1
+                gene_start = max(potential_start, previous_gene_end)
+
+            gene.attributes["start"] = gene_start
+            gene.attributes["end"] = gene_end
+
+    def extend_exon_downstream(self) -> None:
+        """Extend the terminal exon of each transcript downstream.
+
+        Capped at the gene boundary set by extend_gene_coordinates(). The
+        annotated (pre-extension) 3' end is kept in the exon's
+        "unextended_3p_end" attribute: capping at a neighbouring gene can
+        make extended ends coincide.
+        """
+        ext = self.downstream_exon_extension
+        for gene in self.genes.values():
+            for transcript in gene.transcripts.values():
+                if transcript.strand == "+":
+                    exon = max(transcript.regions, key=lambda r: r.end)
+                    exon.attributes["unextended_3p_end"] = exon.end
+                    exon.end = min(exon.end + ext, gene.attributes["end"])
+                else:
+                    exon = min(transcript.regions, key=lambda r: r.start)
+                    exon.attributes["unextended_3p_end"] = exon.start
+                    exon.start = max(exon.start - ext, gene.attributes["start"])
+
+    def define_exons_introns(self) -> None:
+        """Infer intron regions and mark terminal exons for all transcripts.
+
+        Introns are gaps between consecutive exons. The 3′-most exon per
+        transcript gets is_terminal_exon=True in its attributes.
+        """
+        for gene in self.genes.values():
+            for transcript in gene.transcripts.values():
+                transcript.regions.sort(key=lambda r: r.start)
+                exons = [
+                    r for r in transcript.regions if r.region_type == "exon"
+                ]
+
+                # Mark the terminal exon per transcript
+                # (post-extension, strand-aware).
+                if transcript.strand == "+":
+                    max_end = max(e.end for e in exons)
+                    for e in exons:
+                        e.attributes["is_terminal_exon"] = e.end == max_end
+                else:
+                    min_start = min(e.start for e in exons)
+                    for e in exons:
+                        e.attributes["is_terminal_exon"] = e.start == min_start
+
+                introns = []
+                for i in range(len(exons) - 1):
+                    exon1 = exons[i]
+                    exon2 = exons[i + 1]
+                    intron_start = exon1.end
+                    intron_end = exon2.start
+                    if intron_start <= intron_end:
+                        intron = Region(
+                            region_type="intron",
+                            chrom=exon1.chrom,
+                            start=intron_start,
+                            end=intron_end,
+                            strand=exon1.strand,
+                            intron_number=i + 1,
+                            attributes={
+                                "gene_id": gene.gene_id,
+                                "transcript_id": (transcript.transcript_id),
+                            },
+                        )
+                        introns.append(intron)
+
+                transcript.regions = exons + introns
+                transcript.regions.sort(key=lambda r: r.start)
+
+    def construct_segments(self) -> None:
+        """Split each gene into non-overlapping genomic segments.
+
+        Each gene gets exactly one terminal-exon ("TE") segment, the TE
+        island: from the 5' edge of the anchor to the gene's 3' end.
+        The anchor is the union of all terminal exons whose annotated
+        (pre-extension) 3' end is exactly the gene's most 3' one;
+        terminal exons ending anywhere upstream of it do not widen the
+        island. Every boundary strictly inside the island is
+        suppressed, including other transcripts' introns, so it is
+        always one segment.
+
+        Terminal-exon 3' ends never create a boundary (apart from the
+        gene end itself), so a PAS at the 3' end of an upstream-ending
+        transcript sits inside a segment together with the coverage
+        drop after it, rather than on a segment edge.
+
+        Every other segment is classified by plain overlap against all
+        transcripts' real exons/introns: exonic for every transcript
+        touching it -> "EX"; intronic for every transcript touching it
+        -> "IN"; exonic for some and intronic for others -> "AL"
+        (alternative). Each segment gets a segment_number (1-based) and
+        segment_origin ("TE", "EX", "IN", or "AL") in its attributes.
+        Results stored in gene.segments.
+        """
+        for gene in self.genes.values():
+            strand = self._gene_strand(gene)
+            gene_start, gene_end = self._gene_extent(gene)
+
+            all_regions: list[tuple[int, int, Region]] = []
+            for transcript in gene.transcripts.values():
+                for region in transcript.regions:
+                    all_regions.append((region.start, region.end, region))
+
+            all_regions.sort(key=lambda x: (x[0], x[1]))
+
+            # Pre-collect region lists: all exons/introns (for overlap
+            # classification) and terminal exons (to find the anchor).
+            gene_introns: list[Region] = []
+            gene_exons: list[Region] = []
+            gene_terminal_exons: list[Region] = []
+            for transcript in gene.transcripts.values():
+                for r in transcript.regions:
+                    if r.region_type == "intron":
+                        gene_introns.append(r)
+                    elif r.region_type == "exon":
+                        gene_exons.append(r)
+                        if r.attributes.get("is_terminal_exon", False):
+                            gene_terminal_exons.append(r)
+
+            # Every region edge is a boundary except terminal-exon 3'
+            # ends; the gene's own 3' end is added back explicitly.
+            segment_boundaries: set[int] = {gene_start, gene_end}
+            for start, end, region in all_regions:
+                is_te = region.attributes.get("is_terminal_exon", False)
+                if not (is_te and strand == "-"):
+                    segment_boundaries.add(start)
+                if not (is_te and strand == "+"):
+                    segment_boundaries.add(end)
+
+            # Anchor: terminal exons whose annotated (pre-extension) 3' end
+            # is exactly the gene's most 3' one; their union, from its 5'
+            # edge to the gene end, is the TE island.
+            def _three_prime(r: Region, strand: str = strand) -> int:
+                default = r.end if strand == "+" else r.start
+                return int(r.attributes.get("unextended_3p_end", default))
+
+            if strand == "+":
+                best = max(_three_prime(r) for r in gene_terminal_exons)
+                te_start = min(
+                    r.start
+                    for r in gene_terminal_exons
+                    if _three_prime(r) == best
+                )
+                te_island = (te_start, gene_end)
+            else:
+                best = min(_three_prime(r) for r in gene_terminal_exons)
+                te_end = max(
+                    r.end
+                    for r in gene_terminal_exons
+                    if _three_prime(r) == best
+                )
+                te_island = (gene_start, te_end)
+
+            sorted_boundaries = sorted(
+                b
+                for b in segment_boundaries
+                if not te_island[0] < b < te_island[1]
+            )
+            segments: list[Region] = [
+                Region(
+                    region_type="segment",
+                    chrom=all_regions[0][2].chrom,
+                    start=start,
+                    end=end,
+                    strand=strand,
+                    attributes={
+                        "gene_id": gene.gene_id,
+                        "segment_strand": strand,
+                    },
+                )
+                for start, end in zip(
+                    sorted_boundaries, sorted_boundaries[1:], strict=False
+                )
+            ]
+
+            if strand == "-":
+                segments.reverse()
+
+            def _overlaps(
+                a_start: int,
+                a_end: int,
+                b_start: int,
+                b_end: int,
+            ) -> bool:
+                return (a_start < b_end) and (b_start < a_end)
+
+            for i, segment in enumerate(segments):
+                segment.attributes["segment_number"] = i + 1
+                seg_s, seg_e = segment.start, segment.end
+
+                if (seg_s, seg_e) == te_island:
+                    segment.attributes["segment_origin"] = "TE"
+                    continue
+
+                touches_exon = any(
+                    _overlaps(seg_s, seg_e, r.start, r.end)
+                    for r in gene_exons
+                )
+                touches_intron = any(
+                    _overlaps(seg_s, seg_e, r.start, r.end)
+                    for r in gene_introns
+                )
+                if touches_exon and touches_intron:
+                    segment.attributes["segment_origin"] = "AL"
+                elif touches_intron:
+                    segment.attributes["segment_origin"] = "IN"
+                else:
+                    segment.attributes["segment_origin"] = "EX"
+
+            gene.segments = segments
+
+    def process_pas_atlas(self) -> dict[tuple[str, str], IntervalTree]:
+        """Read the PAS atlas and build per-(chrom, strand) interval trees.
+
+        Each atlas entry becomes one PAS. Entries on the same chrom and
+        strand that overlap or touch (no base between them) cannot be
+        told apart by coverage, so they are combined into one PAS: its
+        extent is their union, its atlas_rpm the sum of their RPMs and
+        its name that of the highest-RPM entry. Nearby but separate
+        entries are kept apart; grouping of close PAS for the usage
+        model happens at quantification (--cluster-distance).
+
+        Results are stored in self.pas_df (columns pas_id, chrom, start,
+        end, strand, atlas_rpm, rep_cs).
+
+        Returns:
+            Dict mapping (chrom, strand) to an IntervalTree of PAS
+            intervals; each interval's data is the integer pas_id.
+        """
+        logger.info("Reading PAS atlas...")
+        atlas = _read_pas_atlas(self.pas_atlas_file)
+
+        atlas = atlas.sort_values(
+            ["chrom", "strand", "start", "end"], kind="stable"
+        ).reset_index(drop=True)
+        by_strand = atlas.groupby(["chrom", "strand"], sort=False)
+        prev_max_end = by_strand["end"].cummax().groupby(
+            [atlas["chrom"], atlas["strand"]]
+        ).shift()
+        atlas["group"] = (
+            prev_max_end.isna() | (atlas["start"] > prev_max_end)
+        ).cumsum()
+
+        rep = atlas.loc[
+            atlas.groupby("group")["rpm"].idxmax(), ["group", "name", "start", "end"]
+        ].set_index("group")
+        merged = atlas.groupby("group", sort=False).agg(
+            chrom=("chrom", "first"),
+            strand=("strand", "first"),
+            start=("start", "min"),
+            end=("end", "max"),
+            atlas_rpm=("rpm", "sum"),
+            n_sites=("rpm", "size"),
+        )
+        rep_pos = (rep["start"] + rep["end"]) // 2
+        rep_pos = rep_pos.where(rep["end"] != rep["start"], rep["start"])
+        fallback = (
+            merged["chrom"] + ":" + rep_pos.astype(str) + ":" + merged["strand"]
+        )
+        named = rep["name"].notna() & ~rep["name"].isin(["", "."])
+        merged["rep_cs"] = rep["name"].where(named, fallback)
+
+        n_combined = int((merged["n_sites"] > 1).sum())
+        if n_combined:
+            logger.warning(
+                "%d PAS were formed from overlapping or book-ended atlas "
+                "entries (%d entries in total); their RPMs were summed.",
+                n_combined,
+                int(merged.loc[merged["n_sites"] > 1, "n_sites"].sum()),
+            )
+
+        merged = merged.reset_index(drop=True)
+        merged.insert(0, "pas_id", range(1, len(merged) + 1))
+        self.pas_df = merged[
+            ["pas_id", "chrom", "start", "end", "strand", "atlas_rpm", "rep_cs"]
+        ]
+
+        pas_trees: dict[tuple[str, str], IntervalTree] = {}
+        for row in self.pas_df.itertuples(index=False):
+            key = (row.chrom, row.strand)
+            if key not in pas_trees:
+                pas_trees[key] = IntervalTree()
+            pas_trees[key].add(
+                Interval(int(row.start), int(row.end), data=int(row.pas_id))
+            )
+        return pas_trees
+
+    def identify_pas_in_segments(
+        self,
+        pas_trees: dict[tuple[str, str], IntervalTree],
+    ) -> None:
+        """Overlap segments with PAS sites and build sub-segments.
+
+        The PAS fully contained in a segment cut it into gaps. In
+        transcript direction, the gap upstream of each PAS becomes the
+        sub-segment carrying that PAS's ID; the gap downstream of the
+        last PAS is the trailing sub-segment ("."). A PAS with no base
+        upstream of it inside the segment (it sits on the segment's 5'
+        edge) has no sub-segment to measure a drop on and is left out.
+        Sub-segments are numbered in transcript direction and stored in
+        segment.subsegments; the kept PAS IDs in
+        segment.attributes["overlapping_pas"].
+
+        Args:
+            pas_trees: Interval trees from process_pas_atlas, keyed by
+                (chrom, strand).
+        """
+        logger.info(
+            "Identifying PAS overlaps with segments and "
+            "constructing subsegments..."
+        )
+        n_edge_pas = 0
+
+        for gene in self.genes.values():
+            for segment in gene.segments:
+                chrom = segment.chrom
+                strand = segment.strand
+                seg_start = segment.start
+                seg_end = segment.end
+                segment.attributes["overlapping_pas"] = []
+
+                tree = pas_trees.get((chrom, strand))
+                if tree is None:
+                    continue
+                pas = sorted(
+                    (
+                        iv
+                        for iv in tree[seg_start:seg_end]
+                        if iv.begin >= seg_start and iv.end <= seg_end
+                    ),
+                    key=lambda iv: iv.begin,
+                )
+                if not pas:
+                    continue
+
+                # Genomic gaps around the PAS: gaps[k] lies between PAS k-1
+                # and PAS k (gaps[0] before the first, gaps[-1] after the
+                # last). Atlas PAS never overlap (see process_pas_atlas).
+                bounds = (
+                    [seg_start]
+                    + [x for iv in pas for x in (iv.begin, iv.end)]
+                    + [seg_end]
+                )
+                gaps = list(zip(bounds[::2], bounds[1::2], strict=True))
+                pas_ids = [iv.data for iv in pas]
+                # Label each gap with the PAS immediately downstream of
+                # it in transcript direction ("." for the trailing gap).
+                if strand == "-":
+                    labels = ["."] + pas_ids
+                    gaps.reverse()
+                    labels.reverse()
+                else:
+                    labels = pas_ids + ["."]
+
+                subsegments: list[Region] = []
+                kept: list[int] = []
+                for (start, end), label in zip(gaps, labels, strict=True):
+                    if end <= start:
+                        if label != ".":
+                            n_edge_pas += 1
+                        continue
+                    subsegments.append(
+                        Region(
+                            region_type="subsegment",
+                            chrom=chrom,
+                            start=start,
+                            end=end,
+                            strand=strand,
+                            attributes={
+                                "gene_id": gene.gene_id,
+                                "segment_id": (
+                                    segment.attributes["segment_number"]
+                                ),
+                                "strand": strand,
+                                "subsegment_number": len(subsegments) + 1,
+                                "pas_id": label,
+                            },
+                        )
+                    )
+                    if label != ".":
+                        kept.append(label)
+
+                if not kept:
+                    continue  # only edge PAS: segment has nothing to quantify
+                segment.attributes["overlapping_pas"] = kept
+                segment.subsegments = subsegments
+
+        if n_edge_pas:
+            logger.info(
+                "%d PAS lie on the 5' edge of their segment (no upstream "
+                "sub-segment) and are not quantified.",
+                n_edge_pas,
+            )
+
+    def _assign_segment_ids(self) -> dict[tuple[str, int], str]:
+        """Map (gene_id, segment_number) to a segment ID string.
+
+        IDs take the form {gene_id}:{prefix}{index:03d} where prefix is
+        E (exon), I (intron), or T (terminal exon), and index is a
+        1-based per-type counter within the gene.
+
+        Returns:
+            Dict mapping (gene_id, segment_number) to a segment ID
+            like "ENSG00000186092.1:T001".
+        """
+        seg_id_map: dict[tuple[str, int], str] = {}
+        for gene in self.genes.values():
+            segs = sorted(
+                gene.segments,
+                key=lambda s: s.attributes["segment_number"],
+            )
+            counters: dict[str, int] = {}
+            for seg in segs:
+                origin = seg.attributes.get("segment_origin", "EX")
+                prefix = _ORIGIN_TO_PREFIX.get(origin, "E")
+                counters[prefix] = counters.get(prefix, 0) + 1
+                seg_num = seg.attributes["segment_number"]
+                seg_id_map[(gene.gene_id, seg_num)] = (
+                    f"{gene.gene_id}:{prefix}{counters[prefix]:03d}"
+                )
+        return seg_id_map
+
+    def create_segments_tsv(
+        self,
+        out_tsv: str | None = None,
+        out_debug_prefix: str | None = None,
+    ) -> pd.DataFrame:
+        """Build the segments table; optionally write it and debug BEDs.
+
+        One row per sub-segment in segments with at least one PAS;
+        segments without PAS overlap are omitted. The returned table is
+        exactly what is written to out_tsv, so `paqr3 full` (which uses
+        it in memory) and `paqr3 quant` (which reads the TSV back) see
+        identical input. If out_debug_prefix is given, four headerless
+        BED files are written for genes, segments, subsegments, and PAS
+        sites.
+
+        Args:
+            out_tsv: Output path for the TSV; pass None to skip.
+            out_debug_prefix: Path prefix for debug BEDs (no extension;
+                category suffix appended automatically).
+
+        Returns:
+            DataFrame with columns SEGMENTS_TSV_COLUMNS; pas_start and
+            pas_end are nullable integers (missing on trailing rows).
+        """
+        assert self.pas_df is not None, (
+            "process_pas_atlas() must be called before "
+            "create_segments_tsv()"
+        )
+
+        # Build lookups: integer pas_id → rep_cs, atlas_rpm, cluster coords.
+        id_to_rep: dict[int, str] = {}
+        id_to_rpm: dict[int, float] = {}
+        id_to_pas_start: dict[int, int] = {}
+        id_to_pas_end: dict[int, int] = {}
+        # Also: rep_cs → (chrom, start, end, strand) for debug BED.
+        rep_to_coords: dict[str, tuple[str, int, int, str]] = {}
+        for row in self.pas_df.itertuples(index=False):
+            pid = int(row.pas_id)
+            id_to_rep[pid] = row.rep_cs
+            id_to_rpm[pid] = float(row.atlas_rpm)
+            id_to_pas_start[pid] = int(row.start)
+            id_to_pas_end[pid] = int(row.end)
+            rep_to_coords[row.rep_cs] = (
+                row.chrom, int(row.start), int(row.end), row.strand
+            )
+
+        seg_id_map = self._assign_segment_ids()
+
+        tsv_rows: list[dict] = []
+        debug_rows: list[dict] = []
+        seen_pas: set[str] = set()
+
+        for gene in self.genes.values():
+            if out_debug_prefix:
+                g_start, g_end = self._gene_extent(gene)
+                debug_rows.append({
+                    "chrom": self._gene_chrom(gene), "start": g_start,
+                    "end": g_end, "id": gene.gene_id,
+                    "type": "gene", "score": ".",
+                    "strand": self._gene_strand(gene),
+                })
+
+            for segment in gene.segments:
+                seg_num = segment.attributes["segment_number"]
+                seg_id = seg_id_map[(gene.gene_id, seg_num)]
+
+                if out_debug_prefix:
+                    debug_rows.append({
+                        "chrom": segment.chrom,
+                        "start": segment.start,
+                        "end": segment.end,
+                        "id": seg_id,
+                        "type": "segment",
+                        "score": ".",
+                        "strand": segment.strand,
+                    })
+
+                if not segment.subsegments:
+                    continue  # no PAS overlap → skip from TSV
+
+                for sub in segment.subsegments:
+                    sub_num = sub.attributes["subsegment_number"]
+                    sub_id = f"{seg_id}:{sub_num:03d}"
+                    int_pid = sub.attributes["pas_id"]
+                    if int_pid != ".":
+                        rep_cs = id_to_rep[int_pid]
+                        rpm = id_to_rpm[int_pid]
+                        pas_start: int | None = id_to_pas_start[int_pid]
+                        pas_end: int | None = id_to_pas_end[int_pid]
+                    else:
+                        rep_cs, rpm, pas_start, pas_end = ".", 0.0, None, None
+                    tsv_rows.append({
+                        "chr": sub.chrom,
+                        "start": sub.start,
+                        "end": sub.end,
+                        "subsegment_id": sub_id,
+                        "strand": sub.strand,
+                        "pas_id": rep_cs,
+                        "atlas_rpm": rpm,
+                        "pas_start": pas_start,
+                        "pas_end": pas_end,
+                    })
+
+                    if out_debug_prefix:
+                        debug_rows.append({
+                            "chrom": sub.chrom,
+                            "start": sub.start,
+                            "end": sub.end,
+                            "id": sub_id,
+                            "type": "subsegment",
+                            "score": ".",
+                            "strand": sub.strand,
+                        })
+                        if rep_cs != "." and rep_cs not in seen_pas:
+                            seen_pas.add(rep_cs)
+                            pc, ps, pe, pstr = rep_to_coords[rep_cs]
+                            debug_rows.append({
+                                "chrom": pc,
+                                "start": ps,
+                                "end": pe,
+                                "id": rep_cs,
+                                "type": "pas",
+                                "score": ".",
+                                "strand": pstr,
+                            })
+
+        tsv_df = pd.DataFrame(tsv_rows, columns=SEGMENTS_TSV_COLUMNS)
+        tsv_df = tsv_df.astype(SEGMENTS_TSV_DTYPES)
+        if out_tsv is not None:
+            tsv_df.to_csv(out_tsv, sep="\t", index=False)
+            logger.info(
+                "Segments TSV written to %s (%d subsegments)",
+                out_tsv, len(tsv_df),
+            )
+
+        if out_debug_prefix:
+            debug_df = pd.DataFrame(
+                debug_rows,
+                columns=[
+                    "chrom", "start", "end", "id", "type", "score", "strand",
+                ],
+            )
+            for cat, suffix in (
+                ("gene", "genes"),
+                ("segment", "segments"),
+                ("subsegment", "subsegments"),
+                ("pas", "pas"),
+            ):
+                sub_df = (
+                    debug_df[debug_df["type"] == cat]
+                    .drop(columns=["type"])
+                )
+                path = f"{out_debug_prefix}_{suffix}.bed"
+                sub_df.to_csv(path, sep="\t", index=False, header=False)
+                logger.info("Debug BED written to %s", path)
+
+        return tsv_df
+
+    def compute(self) -> None:
+        """Run all in-memory segmentation steps without writing files.
+
+        Call this before create_segments_tsv.
+        """
+        logger.info("Reading annotation GTF...")
+        gtf_data = read_gtf(self.annotation_file, result_type="pandas")
+
+        logger.info("Parsing GTF to Gene/Transcript/Region objects...")
+        self.genes = self.parse_gtf_to_genes(gtf_data)
+
+        logger.info("Extending gene coordinates...")
+        self.extend_gene_coordinates()
+
+        logger.info("Extending terminal exons...")
+        self.extend_exon_downstream()
+
+        logger.info("Defining exons and introns...")
+        self.define_exons_introns()
+
+        logger.info("Constructing segments...")
+        self.construct_segments()
+
+        logger.info(
+            "Processing PAS atlas and building PAS interval trees..."
+        )
+        pas_trees = self.process_pas_atlas()
+        self._check_chrom_names()
+
+        logger.info(
+            "Identifying PAS in segments and constructing subsegments..."
+        )
+        self.identify_pas_in_segments(pas_trees)
+
+    def run(
+        self,
+        out_tsv: str | None = None,
+        out_debug_prefix: str | None = None,
+    ) -> pd.DataFrame:
+        """Run the full segmentation pipeline.
+
+        Calls compute(), then builds the segments table, writing it to
+        out_tsv if given and debug BEDs if out_debug_prefix is given.
+
+        Args:
+            out_tsv: Output path for the segments TSV; None to skip.
+            out_debug_prefix: Path prefix for debug BED files.
+
+        Returns:
+            The segments table (see create_segments_tsv).
+        """
+        self.compute()
+        return self.create_segments_tsv(
+            out_tsv, out_debug_prefix=out_debug_prefix
+        )
