@@ -1,6 +1,10 @@
 # PAQR3: poly(A) site usage from RNA-Seq
 
 [![license][badge-license]][badge-url-license]
+[![release_gh][badge-release-gh]][badge-url-release-gh]
+[![ci][badge-ci]][badge-url-ci]
+[![release_biocontainer][badge-release-biocontainer]][badge-url-release-biocontainer]
+[![DOI:zenodo][badge-doi-zenodo]][badge-url-doi-zenodo]
 
 PAQR3 estimates how much each poly(A) site (PAS) of a gene is used, from
 standard strand-specific RNA-Seq. Where transcripts end at a PAS, read
@@ -154,5 +158,13 @@ If you use PAQR3, please cite it as given in [CITATION.cff](CITATION.cff)
 
 MIT, see [LICENSE](LICENSE).
 
-[badge-license]: <https://img.shields.io/badge/License-MIT-blue.svg>
+[badge-ci]: <https://github.com/zavolanlab/PAQR3/actions/workflows/tests.yml/badge.svg?branch=main>
+[badge-doi-zenodo]: <https://zenodo.org/badge/926616511.svg>
+[badge-license]: <https://img.shields.io/badge/license-MIT-blue.svg>
+[badge-release-biocontainer]: <https://img.shields.io/badge/BioContainer-%20paqr3-blue?style=flat.svg>
+[badge-release-gh]: <https://img.shields.io/github/v/tag/zavolanlab/PAQR3?color=C39BD3>
+[badge-url-ci]: <https://github.com/zavolanlab/PAQR3/actions/workflows/tests.yml>
+[badge-url-doi-zenodo]: <https://zenodo.org/badge/latestdoi/926616511>
 [badge-url-license]: <LICENSE>
+[badge-url-release-biocontainer]: <https://quay.io/repository/biocontainers/paqr3>
+[badge-url-release-gh]: <https://github.com/zavolanlab/PAQR3/releases>
