@@ -20,12 +20,9 @@ logging.getLogger("gtfparse").setLevel(logging.WARNING)
 _ATLAS_COLUMNS: list[str] = ["chrom", "start", "end", "name", "rpm", "strand"]
 
 # Maps segment_origin values to single-letter type prefixes used in IDs.
-# "EX" -> regular exon, "IN" -> intron, "TE" -> the gene's single terminal-
-# exon anchor, "AL" -> alternative (exonic in some transcripts, intronic
-# in others, excluding the TE anchor itself).
-_ORIGIN_TO_PREFIX: dict[str, str] = {
-    "EX": "E", "IN": "I", "TE": "T", "AL": "A",
-}
+# "TE" -> the gene's single terminal-exon anchor, "EX" -> exonic in every
+# transcript touching it, "IN" -> everything else (intronic in at least one).
+_ORIGIN_TO_PREFIX: dict[str, str] = {"EX": "E", "IN": "I", "TE": "T"}
 
 # Columns excluded when building GTF attribute dicts.
 _GENE_SKIP_COLS: frozenset[str] = frozenset(
@@ -417,12 +414,13 @@ class ConstructSegments:
         transcript sits inside a segment together with the coverage
         drop after it, rather than on a segment edge.
 
-        Every other segment is classified by plain overlap against all
+        Every other segment is classified by overlap against all
         transcripts' real exons/introns: exonic for every transcript
-        touching it -> "EX"; intronic for every transcript touching it
-        -> "IN"; exonic for some and intronic for others -> "AL"
-        (alternative). Each segment gets a segment_number (1-based) and
-        segment_origin ("TE", "EX", "IN", or "AL") in its attributes.
+        touching it -> "EX"; intronic for at least one -> "IN" (this
+        includes alternative last exons, retained introns and
+        read-through terminal exons ending inside another transcript's
+        intron). Each segment gets a segment_number (1-based) and
+        segment_origin ("TE", "EX" or "IN") in its attributes.
         Results stored in gene.segments.
         """
         for gene in self.genes.values():
@@ -436,19 +434,16 @@ class ConstructSegments:
 
             all_regions.sort(key=lambda x: (x[0], x[1]))
 
-            # Pre-collect region lists: all exons/introns (for overlap
-            # classification) and terminal exons (to find the anchor).
+            # Pre-collect introns (for EX/IN classification) and terminal
+            # exons (to find the anchor).
             gene_introns: list[Region] = []
-            gene_exons: list[Region] = []
             gene_terminal_exons: list[Region] = []
             for transcript in gene.transcripts.values():
                 for r in transcript.regions:
                     if r.region_type == "intron":
                         gene_introns.append(r)
-                    elif r.region_type == "exon":
-                        gene_exons.append(r)
-                        if r.attributes.get("is_terminal_exon", False):
-                            gene_terminal_exons.append(r)
+                    elif r.attributes.get("is_terminal_exon", False):
+                        gene_terminal_exons.append(r)
 
             # Every region edge is a boundary except terminal-exon 3'
             # ends; the gene's own 3' end is added back explicitly.
@@ -525,20 +520,13 @@ class ConstructSegments:
                     segment.attributes["segment_origin"] = "TE"
                     continue
 
-                touches_exon = any(
-                    _overlaps(seg_s, seg_e, r.start, r.end)
-                    for r in gene_exons
-                )
                 touches_intron = any(
                     _overlaps(seg_s, seg_e, r.start, r.end)
                     for r in gene_introns
                 )
-                if touches_exon and touches_intron:
-                    segment.attributes["segment_origin"] = "AL"
-                elif touches_intron:
-                    segment.attributes["segment_origin"] = "IN"
-                else:
-                    segment.attributes["segment_origin"] = "EX"
+                segment.attributes["segment_origin"] = (
+                    "IN" if touches_intron else "EX"
+                )
 
             gene.segments = segments
 

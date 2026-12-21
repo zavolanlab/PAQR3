@@ -171,9 +171,9 @@ def test_nested_exon_without_intron_stays_one_te():
     assert _origins(gene) == {(1000, 2000): "TE"}
 
 
-def test_retained_intron_is_alternative():
+def test_retained_intron_is_intronic():
     # tx3 reads through tx1/tx2's intron 1100-1300 and ends inside the
-    # anchor: 1100-1300 is AL, the shared first exon EX, one TE segment.
+    # anchor: 1100-1300 is IN, the shared first exon EX, one TE segment.
     gene = _make_gene(
         "g",
         [
@@ -184,7 +184,7 @@ def test_retained_intron_is_alternative():
     )
     _segment(gene, ext=0)
     assert _origins(gene) == {
-        (1000, 1100): "EX", (1100, 1300): "AL", (1300, 1400): "TE"
+        (1000, 1100): "EX", (1100, 1300): "IN", (1300, 1400): "TE"
     }
 
 
@@ -211,23 +211,41 @@ def test_retained_intron_te_ending_inside_anchor_minus():
     _segment(gene, ext=0)
     origins = _origins(gene)
     assert origins[(100, 1000)] == "TE"
-    assert origins[(1000, 1500)] == "AL"
+    assert origins[(1000, 1500)] == "IN"
     assert origins[(1500, 1600)] == "EX"
     assert list(origins.values()).count("TE") == 1
 
 
 def test_upstream_terminal_exon_end_is_not_a_boundary():
     # CTSZ-like: tx2 ends at 750 inside tx1's intron 600-1000. No cut at
-    # 750, so tx2's PAS shares a segment with the drop after it (AL).
+    # 750: the whole intron is one IN segment, so tx2's PAS shares it with
+    # the drop after it.
     gene = _make_gene(
         "g",
         [[(100, 200), (500, 600), (1000, 2000)], [(100, 200), (500, 750)]],
     )
     _segment(gene, ext=0)
     origins = _origins(gene)
-    assert origins[(600, 1000)] == "AL"
+    assert origins[(600, 1000)] == "IN"
     assert not any(750 in coords for coords in origins)
     assert origins[(1000, 2000)] == "TE"
+
+
+def test_skipped_exon_is_intronic():
+    # tx2 skips tx1's middle exon 500-600: it is intronic for tx2, so IN;
+    # only the exons shared by every transcript touching them are EX.
+    gene = _make_gene(
+        "g",
+        [[(100, 200), (500, 600), (1000, 2000)], [(100, 200), (1000, 2000)]],
+    )
+    _segment(gene, ext=0)
+    assert _origins(gene) == {
+        (100, 200): "EX",
+        (200, 500): "IN",
+        (500, 600): "IN",
+        (600, 1000): "IN",
+        (1000, 2000): "TE",
+    }
 
 
 def test_anchor_requires_exact_three_prime_end():

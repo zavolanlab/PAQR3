@@ -60,14 +60,17 @@ On the human genome (GENCODE, PolyASite 3.0), `segment` takes about 2 min and
 
 **1. Segments.** Each gene's exons and introns, with terminal exons extended
 200 bp downstream (`-de`; never into the next gene on the same strand), are
-cut into non-overlapping segments of four types:
+cut into non-overlapping segments of three types:
 
 | Type | ID letter | Segment |
 |---|---|---|
 | `TE` | `T` | the gene's terminal exon region: from the 5' edge of the terminal exon(s) with the most downstream 3' end to the end of the gene. One per gene, never split. |
 | `EX` | `E` | exonic in every transcript that overlaps it |
-| `IN` | `I` | intronic in every transcript that overlaps it |
-| `AL` | `A` | exonic in some transcripts and intronic in others (e.g. alternative last exons, retained introns) |
+| `IN` | `I` | intronic in at least one transcript that overlaps it (introns, but also skipped exons, retained introns and alternative last exons) |
+
+A transcript's 3' end never starts a new segment: when a transcript ends
+inside another transcript's intron, its PAS and the coverage drop after it
+lie in the same `IN` segment, which runs to the next exon.
 
 The PAS inside a segment cut it into **sub-segments**: each sub-segment is the
 stretch upstream of one PAS, and the trailing sub-segment (`pas_id` `.`) lies

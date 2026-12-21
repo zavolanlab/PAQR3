@@ -20,10 +20,11 @@ gene_multi    +       two transcripts (see below)                      -> two se
 
 gene_multi: tx1 = exons [40000, 41000) + [43000, 45000); tx2 = exons
 [40000, 41000) + [41500, 42000), an alternative last exon inside tx1's
-intron. Segments: EX [40000, 41000), IN [41000, 41500), AL [41500, 43000)
-and TE [43000, 45200). PAS: multi_edge on the AL segment's 5' edge
+intron. Segments: EX [40000, 41000), IN [41000, 41500), IN [41500, 43000)
+(tx2's 3' end is no boundary, so this one runs to tx1's next exon) and TE
+[43000, 45200). PAS: multi_edge on the second IN segment's 5' edge
 (dropped: no upstream sub-segment), multi_ale at tx2's 3' end (single PAS
-of the AL segment), multi_te_a and multi_te_b in the TE segment.
+of that segment), multi_te_a and multi_te_b in the TE segment.
 """
 
 from pathlib import Path
@@ -101,7 +102,7 @@ EXPECTED_STATUS = {
     "gene_zero:T001": "zero_coverage",
     "gene_flat:T001": "below_f_threshold",
     "gene_many:T001": "too_many_pas",
-    "gene_multi:A001": "quantified",
+    "gene_multi:I002": "quantified",
     "gene_multi:T001": "quantified",
 }
 
