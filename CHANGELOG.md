@@ -4,15 +4,15 @@ All notable changes to PAQR3 are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/).
 
-## [0.8.0] - Unreleased
+## [0.9.0] - Unreleased
 
 First public release.
 
 ### Added
 
-- `status` column in the segment results: every segment gets one row, with
-  `quantified`, `zero_coverage`, `no_drop`, `below_f_threshold`,
-  `too_many_pas` or `no_pas`. Only `quantified` segments contribute PAS
+- `status` column in the segment results: every segment with a PAS gets one
+  row, with `quantified`, `zero_coverage`, `no_drop`, `below_f_threshold`
+  or `too_many_pas`. Only `quantified` segments contribute PAS
   usages. New `n_pas` column (number of PAS in the segment).
 - Checks for chromosome naming: an error if the annotation and the PAS
   atlas, or the segments and a BigWig, share no chromosome (e.g. `chr1`
@@ -25,6 +25,11 @@ First public release.
 
 ### Changed
 
+- Three segment types instead of four: the alternative type (`AL`, ID
+  letter `A`) is gone. A segment is `E` only if it is exonic in every
+  transcript that overlaps it, and `I` otherwise (skipped exons, retained
+  introns, alternative last exons, and terminal exons that end inside
+  another transcript's intron).
 - The posterior blends within-segment usages instead of RPMs:
   `posterior_usage = w · observed_usage + (1 − w) · atlas_usage`, so the
   weight of the data no longer depends on the gene's expression;
@@ -70,6 +75,10 @@ First public release.
 - `paqr3 full` ignored `--cluster-distance` and split the drop of a PAS
   cluster equally instead of by atlas RPM, so its results differed from
   `paqr3 segment` + `paqr3 quant`. Both now produce identical results.
+- `paqr3 quant` read the segments TSV with pandas' default float parser,
+  which can be off in the last digit, so atlas RPMs summed from book-ended
+  entries, and the usages derived from them, differed from `paqr3 full` at
+  the 1e-14 level. The TSV is now read back exactly.
 - A PAS on the 5' edge of its segment shifted the pairing of PAS and
   sub-segments within that segment. Such PAS (no upstream sub-segment to
   measure a drop on) are now left out and reported in the log.
@@ -78,4 +87,4 @@ First public release.
 - Downstream extension of a minus-strand gene near the chromosome start no
   longer produces negative coordinates.
 
-[0.8.0]: https://github.com/zavolanlab/PAQR3/releases/tag/v0.8.0
+[0.9.0]: https://github.com/zavolanlab/PAQR3/releases/tag/v0.9.0

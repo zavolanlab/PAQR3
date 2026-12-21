@@ -9,8 +9,10 @@ gene          strand  PAS (atlas RPM)                    coverage -> status
 gene_plus     +       pair_a 90 + pair_b 10 (100 bp       100/60/30/5 -> quantified;
                       apart, one cluster), distal 50       pair drop split 90:10
 gene_minus    -       mirror image of gene_plus            80/50/20/3  -> quantified
-gene_single   +       single_a 20 + single_b 40, book-     40 -> 5     -> quantified
-                      ended: one PAS "single_b", RPM 60    (single PAS, no F-test)
+gene_single   +       single_a 20.1 + single_b 40.2,       40 -> 5     -> quantified
+                      book-ended: one PAS "single_b", RPM  (single PAS, no F-test)
+                      60.300000000000004 (the segments
+                      TSV must round-trip it exactly)
 gene_rising   +       rising 30                            5 -> 40     -> no_drop
 gene_zero     +       zero 30                              none        -> zero_coverage
 gene_flat     +       flat_a 30, flat_b 30 (1 kb apart)    flat 20     -> below_f_threshold
@@ -58,8 +60,8 @@ ATLAS = [
     ("minus_pair_a", 12500, 12501, 90.0, "-"),
     ("minus_pair_b", 12400, 12401, 10.0, "-"),
     ("minus_distal", 10500, 10501, 50.0, "-"),
-    ("single_a", 21000, 21005, 20.0, "+"),
-    ("single_b", 21005, 21010, 40.0, "+"),
+    ("single_a", 21000, 21005, 20.1, "+"),
+    ("single_b", 21005, 21010, 40.2, "+"),
     ("rising", 25000, 25001, 30.0, "+"),
     ("zero", 29000, 29001, 30.0, "+"),
     ("flat_a", 33000, 33001, 30.0, "+"),

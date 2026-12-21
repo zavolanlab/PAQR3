@@ -18,7 +18,6 @@ logger = logging.getLogger(__name__)
 # segment results).  Only "quantified" segments contribute PAS usages.
 STATUS_QUANTIFIED = "quantified"  # usage pattern found; PAS usages reported
 STATUS_ZERO_COVERAGE = "zero_coverage"  # no coverage in the whole segment
-STATUS_NO_PAS = "no_pas"  # segment contains no PAS
 STATUS_TOO_MANY_PAS = "too_many_pas"  # more PAS clusters than max_pas_count
 STATUS_BELOW_F_THRESHOLD = "below_f_threshold"  # no pattern reached the F
 STATUS_NO_DROP = "no_drop"  # coverage does not drop after the PAS
@@ -176,14 +175,6 @@ def evaluate_all_pas_usage_patterns(
             "unique_pas_ids": unique_pas_ids,
         }
 
-    # 3) No PAS at all? skip
-    if not unique_pas_ids:
-        logger.debug(
-            "DEBUG: [%s] No PAS found in this segment, skipping.",
-            segment_id,
-        )
-        return _skipped_result(STATUS_NO_PAS, unique_pas_ids)
-
     # Extract atlas_rpm and centre positions for each PAS (in PAS order).
     atlas_rpms: list[float] = []
     pas_centers: list = []
@@ -232,7 +223,7 @@ def evaluate_all_pas_usage_patterns(
 
     m = n_clusters  # DFS dimensionality = number of clusters
 
-    # 4) Too many clusters? skip
+    # 3) Too many clusters? skip
     if m > max_pas_count:
         logger.debug(
             "DEBUG: [%s] Too many clusters (%d); "
@@ -243,7 +234,7 @@ def evaluate_all_pas_usage_patterns(
             STATUS_TOO_MANY_PAS, unique_pas_ids, {"n_clusters": m}
         )
 
-    # 5) Evaluate every monotone cluster pattern via pruned DFS.
+    # 4) Evaluate every monotone cluster pattern via pruned DFS.
     #
     # slices[k] now holds the sub-segment indices of all PAS in cluster k.
     # The DFS explores cut/no-cut at each cluster boundary.  A group of
@@ -347,7 +338,7 @@ def evaluate_all_pas_usage_patterns(
 
     _dfs(0, 0, float("inf"), [], [])
 
-    # 6) If none passed, skip
+    # 5) If none passed, skip
     if not combos_info:
         logger.debug(
             "DEBUG: [%s] No PAS combinations met the F-stat "
@@ -356,7 +347,7 @@ def evaluate_all_pas_usage_patterns(
         )
         return _skipped_result(STATUS_BELOW_F_THRESHOLD, unique_pas_ids)
 
-    # 7) Compute the mathematical union (OR of all passing patterns) for
+    # 6) Compute the mathematical union (OR of all passing patterns) for
     # debug reporting, then derive the active pattern via greedy monotone
     # accumulation.
     union_pattern = [

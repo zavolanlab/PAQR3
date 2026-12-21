@@ -168,7 +168,14 @@ def read_segments_tsv(path: str) -> pd.DataFrame:
         ValueError: If required columns are missing (e.g. a TSV written
             by an older PAQR3 version).
     """
-    df = pd.read_csv(path, sep="\t", dtype=SEGMENTS_TSV_DTYPES)
+    # round_trip: the default float parser can be off by one ULP, which made
+    # atlas_rpm (and every usage derived from it) differ from `paqr3 full`.
+    df = pd.read_csv(
+        path,
+        sep="\t",
+        dtype=SEGMENTS_TSV_DTYPES,
+        float_precision="round_trip",
+    )
     missing = [c for c in SEGMENTS_TSV_COLUMNS if c not in df.columns]
     if missing:
         raise ValueError(

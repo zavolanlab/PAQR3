@@ -41,7 +41,9 @@ def _paqr3(data, out_dir, **kwargs) -> PAQR3:
 
 def _read(results_dir, sample, table, ext=".tsv") -> pd.DataFrame:
     return pd.read_csv(
-        results_dir / f"{sample}_{table}_results{ext}", sep="\t"
+        results_dir / f"{sample}_{table}_results{ext}",
+        sep="\t",
+        float_precision="round_trip",
     )
 
 
@@ -79,7 +81,7 @@ class TestResults:
     @pytest.mark.parametrize("table", TABLES)
     def test_full_matches_segment_plus_quant(self, results, table):
         pd.testing.assert_frame_equal(
-            results["split"][table], results["full"][table]
+            results["split"][table], results["full"][table], check_exact=True
         )
 
     def test_segment_status(self, results):
@@ -100,7 +102,7 @@ class TestResults:
 
     def test_book_ended_atlas_sites_combined(self, results):
         sub = results["split"]["subsegment"].set_index("pas_id")
-        assert sub.loc["single_b", "atlas_rpm"] == pytest.approx(60.0)
+        assert sub.loc["single_b", "atlas_rpm"] == 20.1 + 40.2
         pas = results["split"]["pas"].set_index("pas_id")
         assert tuple(pas.loc["single_b", ["start", "end"]]) == (21000, 21010)
 

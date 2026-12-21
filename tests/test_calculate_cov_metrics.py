@@ -39,7 +39,6 @@ def _sub(pas_id: str, coverage, **extra) -> dict:
     "status, subsegments, kwargs",
     [
         ("zero_coverage", [_sub("p1", [0, 0]), _sub(".", [0, 0])], {}),
-        ("no_pas", [_sub(".", [5, 5])], {}),
         # Single PAS: usage 1 if coverage drops after it, else no_drop.
         ("quantified", [_sub("p1", _cov(10)), _sub(".", _cov(4))], {}),
         ("no_drop", [_sub("p1", _cov(3)), _sub(".", _cov(6))], {}),
